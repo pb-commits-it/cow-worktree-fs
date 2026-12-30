@@ -50,6 +50,14 @@ pub enum CowError {
     #[error("checkpoint `{label}` not found on fork `{fork_id}`")]
     CheckpointNotFound { fork_id: String, label: String },
 
+    #[error("workspace quota exceeded on fork `{fork_id}` ({resource:?}: observed {observed} > limit {limit})")]
+    QuotaExceeded {
+        fork_id: String,
+        resource: crate::quota::QuotaResource,
+        limit: u64,
+        observed: u64,
+    },
+
     #[error("symlink `{path}` escapes workspace root via target `{target}`")]
     SymlinkEscape { path: PathBuf, target: String },
 

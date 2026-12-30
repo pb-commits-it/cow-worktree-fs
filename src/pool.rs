@@ -15,6 +15,7 @@ use crate::merkle::{
     compute_diff, compute_plan_digest, solve_nway, DiffStats, MergePlan, MultiWorkspaceMergeReport,
     WorkspaceDiff,
 };
+use crate::quota::{measure_fork_quota, BirthInodeIndex, QuotaUsage, WorkspaceQuota};
 use crate::sys::{
     create_dir_0700, now_ns, probe_fs_ctime_ns, sync_dir_fd, wait_past_fs_tick, ForkLease,
     PoolLock, RACY_MTIME_MARGIN_NS,
@@ -67,6 +68,8 @@ pub struct PoolConfig {
     pub external_hardlink_policy: ExternalHardlinkPolicy,
     #[serde(default)]
     pub allow_submounts_in_forks: bool,
+    #[serde(default)]
+    pub default_quota: WorkspaceQuota,
 }
 
 impl Default for PoolConfig {
@@ -83,6 +86,7 @@ impl Default for PoolConfig {
             max_forks: 256,
             external_hardlink_policy: ExternalHardlinkPolicy::Reject,
             allow_submounts_in_forks: false,
+            default_quota: WorkspaceQuota::default(),
         }
     }
 }
@@ -111,6 +115,20 @@ impl PoolConfig {
         self.allow_submounts_in_forks = allow;
         self
     }
+
+    /// Sets the default per-workspace resource quota persisted in `.cow-wt/state.json`.
+    pub fn with_default_quota(mut self, quota: WorkspaceQuota) -> Self {
+        self.default_quota = quota;
+        self
+    }
+}
+
+pub(crate) struct UnlockedQuotaContext {
+    pub birth_base: Manifest,
+    pub fork_watermark_ns: i128,
+    pub quota: WorkspaceQuota,
+    pub pool_max_files: usize,
+    pub pool_max_depth: usize,
 }
 
 pub(crate) struct PreparedMerge {
@@ -150,6 +168,8 @@ pub(crate) struct ForkRecord {
     pub ctime_watermark_ns: i128,
     #[serde(default)]
     pub birth_merkle_root: String,
+    #[serde(default)]
+    pub quota_override: Option<WorkspaceQuota>,
 }
 
 impl ForkRecord {
@@ -174,6 +194,8 @@ pub(crate) struct PoolState {
     pub base_ctime_watermark_ns: i128,
     #[serde(default)]
     pub retired_base_inodes: Vec<RetiredBaseInode>,
+    #[serde(default)]
+    pub default_quota: WorkspaceQuota,
     pub forks: BTreeMap<String, ForkRecord>,
 }
 
@@ -216,11 +238,115 @@ impl ForkHandle {
 
     /// Writes `data` to a relative path inside this fork via held-fd `openat` + atomic `renameat`
     /// copy-up, preventing symlink-swap TOCTOU races without acquiring `PoolLock`.
+    ///
+    /// When a workspace quota is active on this fork (or pool default), performs a lock-free
+    /// single-writer advisory quota projection (O(1) bypass when unbounded) before mutating disk.
     pub fn write_cow(&self, rel: impl AsRef<Path>, data: &[u8]) -> Result<(), CowError> {
         let rel = rel.as_ref();
         validate_relative_path(rel)?;
         let fork_fd = open_fork_root_fd(&self.meta_dir, self.id.as_str())?;
+        self.project_write_quota_unlocked(fork_fd.as_fd(), rel, data.len() as u64)?;
         write_file_beneath(fork_fd.as_fd(), rel, data, 0o644, false)
+    }
+
+    fn project_write_quota_unlocked(
+        &self,
+        fork_fd: std::os::fd::BorrowedFd<'_>,
+        rel: &Path,
+        new_len: u64,
+    ) -> Result<(), CowError> {
+        let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
+        let Some(rec) = state.forks.get(self.id.as_str()) else {
+            return Err(CowError::ForkNotFound(self.id.0.clone()));
+        };
+        let quota = rec.quota_override.as_ref().unwrap_or(&state.default_quota);
+        if quota.is_unbounded() {
+            return Ok(());
+        }
+
+        let birth_base = load_birth_base_from(&self.meta_dir, &rec.birth_merkle_root)?;
+        let usage = measure_fork_quota(
+            &self.meta_dir,
+            self.id.as_str(),
+            rec.strategy,
+            &birth_base,
+            rec.effective_ctime_watermark_ns(),
+            quota,
+            500_000,
+            128,
+            false,
+        )?;
+        let birth_inodes = BirthInodeIndex::from_manifest(&birth_base);
+        let existing = match fstatat_beneath_fd(fork_fd, rel) {
+            Ok(s) => s,
+            Err(CowError::ConfinementViolation { .. }) => None,
+            Err(e) => return Err(e),
+        };
+
+        let mut projected = usage;
+        // Account for missing ancestor directories that `write_file_beneath` will create.
+        if let Some(parent) = rel.parent() {
+            let mut cur = PathBuf::new();
+            for comp in parent.components() {
+                if let std::path::Component::Normal(name) = comp {
+                    cur.push(name);
+                    if fstatat_beneath_fd(fork_fd, &cur).ok().flatten().is_none() {
+                        projected.files = projected.files.saturating_add(1);
+                        projected.inodes = projected.inodes.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        match existing {
+            Some(old) if old.is_regular() => {
+                let was_birth_base = rec.strategy == CowStrategy::HardlinkCow
+                    && birth_inodes.is_birth_base_inode(old.dev, old.ino);
+                if was_birth_base {
+                    // Copy-up replaces a shared base hardlink with a fresh fork-local inode.
+                    projected.total_bytes = projected
+                        .total_bytes
+                        .saturating_sub(old.size)
+                        .saturating_add(new_len);
+                    projected.delta_bytes = projected.delta_bytes.saturating_add(new_len);
+                } else if old.nlink <= 1 {
+                    // Overwriting a unique fork-local file replaces its logical size in place.
+                    projected.total_bytes = projected
+                        .total_bytes
+                        .saturating_sub(old.size)
+                        .saturating_add(new_len);
+                    projected.delta_bytes = projected
+                        .delta_bytes
+                        .saturating_sub(old.size)
+                        .saturating_add(new_len);
+                } else {
+                    // Overwriting one link of an intra-fork hardlink leaves the old inode alive.
+                    projected.total_bytes = projected.total_bytes.saturating_add(new_len);
+                    projected.delta_bytes = projected.delta_bytes.saturating_add(new_len);
+                    projected.inodes = projected.inodes.saturating_add(1);
+                }
+            }
+            Some(_) => {
+                projected.total_bytes = projected.total_bytes.saturating_add(new_len);
+                projected.delta_bytes = projected.delta_bytes.saturating_add(new_len);
+            }
+            None => {
+                projected.files = projected.files.saturating_add(1);
+                projected.inodes = projected.inodes.saturating_add(1);
+                projected.total_bytes = projected.total_bytes.saturating_add(new_len);
+                projected.delta_bytes = projected.delta_bytes.saturating_add(new_len);
+            }
+        }
+
+        if let Some(breach) = quota.check_usage(&projected) {
+            return Err(CowError::QuotaExceeded {
+                fork_id: self.id.0.clone(),
+                resource: breach.resource,
+                limit: breach.limit,
+                observed: breach.observed,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -258,76 +384,87 @@ impl WorkspacePool {
         let state_path = meta_dir.join("state.json");
         let manifest_path = meta_dir.join("base_manifest.json");
 
-        let (strategy, ephemera_globs) = if state_path.exists() && manifest_path.exists() {
-            let mut state: PoolState = read_json(&state_path)?;
-            let old_base: Manifest = read_json(&manifest_path)?;
-            let selected = cfg.force_strategy.unwrap_or(state.strategy);
-            let recovered_committed = recover_pending_transactions(&root, &meta_dir)?;
-            let mut state_dirty = false;
-            let cur_base = if recovered_committed {
-                let rebuilt = rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
-                if selected == CowStrategy::HardlinkCow {
-                    record_retired_base_inodes(&mut state, &old_base, &rebuilt);
+        let (strategy, ephemera_globs, effective_default_quota) =
+            if state_path.exists() && manifest_path.exists() {
+                let mut state: PoolState = read_json(&state_path)?;
+                let old_base: Manifest = read_json(&manifest_path)?;
+                let selected = cfg.force_strategy.unwrap_or(state.strategy);
+                let recovered_committed = recover_pending_transactions(&root, &meta_dir)?;
+                let mut state_dirty = false;
+                let cur_base = if recovered_committed {
+                    let rebuilt = rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
+                    if selected == CowStrategy::HardlinkCow {
+                        record_retired_base_inodes(&mut state, &old_base, &rebuilt);
+                        state_dirty = true;
+                    }
+                    rebuilt
+                } else {
+                    old_base
+                };
+                if !cfg.default_quota.is_unbounded() && state.default_quota != cfg.default_quota {
+                    state.default_quota = cfg.default_quota.clone();
                     state_dirty = true;
                 }
-                rebuilt
+                if state.format_version < POOL_FORMAT_VERSION {
+                    upgrade_v01_state(&meta_dir, &mut state, &cur_base)?;
+                    state_dirty = true;
+                }
+                if state_dirty {
+                    write_json_atomic(&state_path, &state)?;
+                }
+                (selected, state.ephemera_globs, state.default_quota)
             } else {
-                old_base
-            };
-            if state.format_version < POOL_FORMAT_VERSION {
-                upgrade_v01_state(&meta_dir, &mut state, &cur_base)?;
-                state_dirty = true;
-            }
-            if state_dirty {
+                let probed = backend::probe_strategy(&meta_dir.join("probe"));
+                let selected = cfg.force_strategy.unwrap_or(probed);
+                let scan_root = if selected == CowStrategy::HardlinkCow {
+                    let base_dir = meta_dir.join("base");
+                    hardlink::build_readonly_base_snapshot(
+                        &root,
+                        &base_dir,
+                        cfg.special_file_policy,
+                        cfg.max_depth,
+                    )?;
+                    base_dir
+                } else {
+                    root.clone()
+                };
+                let scan_cfg = ScanConfig {
+                    previous: None,
+                    strategy: selected,
+                    fork_start_floor_ns: None,
+                    fork_end_ctime_ns: None,
+                    max_files: cfg.max_files,
+                    max_depth: cfg.max_depth,
+                    special_file_policy: cfg.special_file_policy,
+                    enforce_same_mount: false,
+                    extra_known_base_inodes: None,
+                };
+                let scan = Manifest::scan(&scan_root, &scan_cfg)?;
+                store_base_snapshot(&meta_dir, &scan.manifest)?;
+                write_json_atomic(&manifest_path, &scan.manifest)?;
+                let init_ctime_ns = probe_fs_ctime_ns(&meta_dir.join(".ctime-probe"))?;
+                wait_past_fs_tick(&meta_dir.join(".ctime-probe"), init_ctime_ns)?;
+                let state = PoolState {
+                    format_version: POOL_FORMAT_VERSION,
+                    strategy: selected,
+                    ephemera_globs: cfg.ephemera_globs.clone(),
+                    last_link_ctime_ns: init_ctime_ns,
+                    base_ctime_watermark_ns: init_ctime_ns,
+                    retired_base_inodes: Vec::new(),
+                    default_quota: cfg.default_quota.clone(),
+                    forks: BTreeMap::new(),
+                };
                 write_json_atomic(&state_path, &state)?;
-            }
-            (selected, state.ephemera_globs)
-        } else {
-            let probed = backend::probe_strategy(&meta_dir.join("probe"));
-            let selected = cfg.force_strategy.unwrap_or(probed);
-            let scan_root = if selected == CowStrategy::HardlinkCow {
-                let base_dir = meta_dir.join("base");
-                hardlink::build_readonly_base_snapshot(
-                    &root,
-                    &base_dir,
-                    cfg.special_file_policy,
-                    cfg.max_depth,
-                )?;
-                base_dir
-            } else {
-                root.clone()
+                (
+                    selected,
+                    cfg.ephemera_globs.clone(),
+                    cfg.default_quota.clone(),
+                )
             };
-            let scan_cfg = ScanConfig {
-                previous: None,
-                strategy: selected,
-                fork_start_floor_ns: None,
-                fork_end_ctime_ns: None,
-                max_files: cfg.max_files,
-                max_depth: cfg.max_depth,
-                special_file_policy: cfg.special_file_policy,
-                enforce_same_mount: false,
-                extra_known_base_inodes: None,
-            };
-            let scan = Manifest::scan(&scan_root, &scan_cfg)?;
-            store_base_snapshot(&meta_dir, &scan.manifest)?;
-            write_json_atomic(&manifest_path, &scan.manifest)?;
-            let init_ctime_ns = probe_fs_ctime_ns(&meta_dir.join(".ctime-probe"))?;
-            wait_past_fs_tick(&meta_dir.join(".ctime-probe"), init_ctime_ns)?;
-            let state = PoolState {
-                format_version: POOL_FORMAT_VERSION,
-                strategy: selected,
-                ephemera_globs: cfg.ephemera_globs.clone(),
-                last_link_ctime_ns: init_ctime_ns,
-                base_ctime_watermark_ns: init_ctime_ns,
-                retired_base_inodes: Vec::new(),
-                forks: BTreeMap::new(),
-            };
-            write_json_atomic(&state_path, &state)?;
-            (selected, cfg.ephemera_globs.clone())
-        };
         let ephemera_set = compile_ephemera_globs(&ephemera_globs)?;
         let mut cfg = cfg;
         cfg.ephemera_globs = ephemera_globs;
+        cfg.default_quota = effective_default_quota;
 
         Ok(Self {
             root,
@@ -466,6 +603,7 @@ impl WorkspacePool {
                     created_end_ctime_ns: end_ctime_ns,
                     ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
+                    quota_override: None,
                 },
             );
         }
@@ -495,6 +633,7 @@ impl WorkspacePool {
                     created_end_ctime_ns: end_ctime_ns,
                     ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
+                    quota_override: None,
                 },
             );
         }
@@ -669,16 +808,7 @@ impl WorkspacePool {
     }
 
     fn load_birth_base(&self, birth_hex: &str) -> Result<Manifest, CowError> {
-        if !birth_hex.is_empty() {
-            let p = self
-                .meta_dir
-                .join("bases")
-                .join(format!("{birth_hex}.json"));
-            if p.is_file() {
-                return read_json(&p);
-            }
-        }
-        self.base_manifest()
+        load_birth_base_from(&self.meta_dir, birth_hex)
     }
 
     /// Read-only verification of all live `.cow-wt/base/` inodes AND every retired base inode
@@ -1049,6 +1179,126 @@ impl WorkspacePool {
         Ok(state.forks.keys().cloned().map(ForkId).collect())
     }
 
+    /// Reads fork quota and birth-base context lock-free for live `exec` monitoring.
+    pub(crate) fn read_quota_context_unlocked(
+        &self,
+        fork: &ForkId,
+    ) -> Result<UnlockedQuotaContext, CowError> {
+        validate_fork_label(fork.as_str())?;
+        let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
+        let rec = state
+            .forks
+            .get(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        let quota = rec
+            .quota_override
+            .clone()
+            .unwrap_or_else(|| state.default_quota.clone());
+        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        Ok(UnlockedQuotaContext {
+            birth_base,
+            fork_watermark_ns: rec.effective_ctime_watermark_ns(),
+            quota,
+            pool_max_files: self.cfg.max_files,
+            pool_max_depth: self.cfg.max_depth,
+        })
+    }
+
+    /// Updates the pool-wide default quota persisted in `.cow-wt/state.json` under `LOCK_EX`.
+    pub fn set_pool_quota(&self, quota: WorkspaceQuota) -> Result<(), CowError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        let mut state = self.read_state_locked(&lock)?;
+        state.default_quota = quota;
+        self.write_state_locked(&lock, &state)
+    }
+
+    /// Sets or clears (`None`) a per-fork quota override persisted in `.cow-wt/state.json` under `LOCK_EX`.
+    pub fn set_fork_quota(
+        &self,
+        fork: &ForkId,
+        quota: Option<WorkspaceQuota>,
+    ) -> Result<(), CowError> {
+        validate_fork_label(fork.as_str())?;
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        let mut state = self.read_state_locked(&lock)?;
+        let rec = state
+            .forks
+            .get_mut(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        rec.quota_override = quota;
+        self.write_state_locked(&lock, &state)
+    }
+
+    /// Returns the effective `WorkspaceQuota` configured for `fork` (override or pool default).
+    pub fn effective_quota(&self, fork: &ForkId) -> Result<WorkspaceQuota, CowError> {
+        validate_fork_label(fork.as_str())?;
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let state = self.read_state_locked(&lock)?;
+        let rec = state
+            .forks
+            .get(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        Ok(rec
+            .quota_override
+            .clone()
+            .unwrap_or_else(|| state.default_quota.clone()))
+    }
+
+    /// Measures current resource usage and evaluates quota limits for `fork` under `LOCK_SH`.
+    pub fn check_quota(&self, fork: &ForkId) -> Result<QuotaUsage, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        self.check_quota_locked(&lock, fork)
+    }
+
+    /// Measures and enforces quota limits for `fork` under `LOCK_SH`, returning `CowError::QuotaExceeded` on breach.
+    pub fn enforce_quota(&self, fork: &ForkId) -> Result<QuotaUsage, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        self.enforce_quota_locked(&lock, fork)
+    }
+
+    pub(crate) fn check_quota_locked(
+        &self,
+        lock: &PoolLock,
+        fork: &ForkId,
+    ) -> Result<QuotaUsage, CowError> {
+        validate_fork_label(fork.as_str())?;
+        let state = self.read_state_locked(lock)?;
+        let rec = state
+            .forks
+            .get(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        let quota = rec.quota_override.as_ref().unwrap_or(&state.default_quota);
+        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        measure_fork_quota(
+            &self.meta_dir,
+            fork.as_str(),
+            rec.strategy,
+            &birth_base,
+            rec.effective_ctime_watermark_ns(),
+            quota,
+            self.cfg.max_files,
+            self.cfg.max_depth,
+            false,
+        )
+    }
+
+    pub(crate) fn enforce_quota_locked(
+        &self,
+        lock: &PoolLock,
+        fork: &ForkId,
+    ) -> Result<QuotaUsage, CowError> {
+        let usage = self.check_quota_locked(lock, fork)?;
+        if let Some(breach) = &usage.breach {
+            return Err(CowError::QuotaExceeded {
+                fork_id: fork.0.clone(),
+                resource: breach.resource,
+                limit: breach.limit,
+                observed: breach.observed,
+            });
+        }
+        Ok(usage)
+    }
+
     /// Plans a multi-workspace 3-way merge across `forks`, returning a commutative conflict matrix,
     /// sound Wave 1 `clean_subset` / `clean_plan`, informational Wave 2+ groupings, and a pinned
     /// anti-TOCTOU `report_blake3` digest under a shared pool lock.
@@ -1108,6 +1358,7 @@ impl WorkspacePool {
                 .forks
                 .get(fid.as_str())
                 .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
+            self.enforce_quota_locked(lock, fid)?;
             let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
             let (diff, manifest, ext_links) =
                 self.diff_with_manifest_locked(lock, fid, include_ephemera)?;
@@ -1499,6 +1750,16 @@ fn rebuild_base_and_manifest(
     store_base_snapshot(meta_dir, &scan.manifest)?;
     write_json_atomic(&meta_dir.join("base_manifest.json"), &scan.manifest)?;
     Ok(scan.manifest)
+}
+
+fn load_birth_base_from(meta_dir: &Path, birth_hex: &str) -> Result<Manifest, CowError> {
+    if !birth_hex.is_empty() {
+        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
+        if p.is_file() {
+            return read_json(&p);
+        }
+    }
+    read_json(&meta_dir.join("base_manifest.json"))
 }
 
 pub(crate) fn hex_root(root: &[u8; 32]) -> String {

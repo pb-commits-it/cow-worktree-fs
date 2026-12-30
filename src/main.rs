@@ -1,7 +1,8 @@
-use clap::{error::ErrorKind, Parser, Subcommand};
+use clap::{error::ErrorKind, Args, Parser, Subcommand};
+use cow_worktree_fs::runner::{enable_cli_subreaper, reap_cli_subreaper_descendants};
 use cow_worktree_fs::{
     parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, CheckpointFaultMode,
-    CowError, ExecConfig, FaultMode, ForkId, MergeError, PoolConfig, WorkspacePool,
+    CowError, ExecConfig, FaultMode, ForkId, MergeError, PoolConfig, WorkspacePool, WorkspaceQuota,
     DEFAULT_EPHEMERA_GLOBS,
 };
 use serde::Serialize;
@@ -24,6 +25,45 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Debug, Default, Args)]
+struct QuotaFlags {
+    /// Maximum logical bytes (`st_size`) across fork + `$TMPDIR`.
+    #[arg(long = "max-bytes")]
+    max_total_bytes: Option<u64>,
+    /// Maximum allocated disk bytes (`st_blocks * 512`) across fork + `$TMPDIR`.
+    #[arg(long = "max-allocated-bytes")]
+    max_allocated_bytes: Option<u64>,
+    /// Maximum non-base delta bytes inside the fork directory.
+    #[arg(long = "max-delta-bytes")]
+    max_delta_bytes: Option<u64>,
+    /// Maximum logical bytes inside the fork's isolated `$TMPDIR`.
+    #[arg(long = "max-tmp-bytes")]
+    max_tmp_bytes: Option<u64>,
+    /// Maximum deduplicated bytes inside the fork's checkpoint object store.
+    #[arg(long = "max-checkpoint-bytes")]
+    max_checkpoint_bytes: Option<u64>,
+    /// Maximum filesystem entry count across fork + `$TMPDIR`.
+    #[arg(long = "max-files")]
+    max_files: Option<usize>,
+    /// Maximum distinct `(dev, ino)` inode count across fork + `$TMPDIR`.
+    #[arg(long = "max-inodes")]
+    max_inodes: Option<u64>,
+}
+
+impl QuotaFlags {
+    fn into_quota(self) -> WorkspaceQuota {
+        WorkspaceQuota {
+            max_total_bytes: self.max_total_bytes,
+            max_allocated_bytes: self.max_allocated_bytes,
+            max_delta_bytes: self.max_delta_bytes,
+            max_tmp_bytes: self.max_tmp_bytes,
+            max_checkpoint_bytes: self.max_checkpoint_bytes,
+            max_files: self.max_files,
+            max_inodes: self.max_inodes,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Initialize a workspace pool and record its base BLAKE3 Merkle manifest.
@@ -31,6 +71,8 @@ enum Commands {
         /// Comma-separated ephemera globs excluded from diffs/merges by default.
         #[arg(long = "ephemera-glob")]
         ephemera_glob: Option<String>,
+        #[command(flatten)]
+        quota: QuotaFlags,
         #[arg(long)]
         json: bool,
     },
@@ -85,6 +127,11 @@ enum Commands {
     Checkpoint {
         #[command(subcommand)]
         action: CheckpointCommands,
+    },
+    /// Inspect or configure per-workspace resource quotas.
+    Quota {
+        #[command(subcommand)]
+        action: QuotaCommands,
     },
     /// Atomically merge one or more forks using N-way 3-way conflict solving.
     Merge {
@@ -161,6 +208,29 @@ enum CheckpointCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum QuotaCommands {
+    /// Show configured quota limits and measured resource consumption for a fork.
+    Show {
+        fork_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set pool-wide default quota (or a per-fork override when `--fork` is given).
+    Set {
+        /// Optional fork ID to override instead of the pool-wide default.
+        #[arg(long)]
+        fork: Option<String>,
+        /// Clear the per-fork override (or reset pool default to unbounded).
+        #[arg(long)]
+        clear: bool,
+        #[command(flatten)]
+        quota: QuotaFlags,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct ForkSummary {
     id: String,
@@ -177,6 +247,7 @@ impl From<CowError> for CliErr {
     fn from(err: CowError) -> Self {
         let code = match &err {
             CowError::HardlinkInPlaceViolation { .. } => 2,
+            CowError::QuotaExceeded { .. } => 3,
             CowError::ForkBusy(_) => 4,
             _ => 1,
         };
@@ -226,6 +297,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
     match cli.command {
         Commands::Init {
             ephemera_glob,
+            quota,
             json,
         } => {
             let globs: Vec<String> = match ephemera_glob {
@@ -239,7 +311,10 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     .map(|s| (*s).to_string())
                     .collect(),
             };
-            let cfg = PoolConfig::default().with_ephemera_globs(globs.clone());
+            let default_quota = quota.into_quota();
+            let cfg = PoolConfig::default()
+                .with_ephemera_globs(globs.clone())
+                .with_default_quota(default_quota.clone());
             let pool = WorkspacePool::open_or_init(&cli.root, cfg)?;
             let manifest = pool.base_manifest()?;
             if json {
@@ -248,6 +323,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     "strategy": pool.probe_strategy(),
                     "entries": manifest.entries.len(),
                     "ephemera_globs": globs,
+                    "default_quota": pool.config().default_quota,
                 });
                 println!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
@@ -301,6 +377,9 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             json,
             cmd,
         } => {
+            // Enable Linux child subreaper strictly in the CLI `exec` process so escaped `setsid`
+            // descendants reparent here and are cleaned up before exit.
+            enable_cli_subreaper();
             let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let fork_ids = parse_fork_selector(&forks)?;
             let (program, args) = cmd.split_first().ok_or("missing command after --")?;
@@ -310,15 +389,18 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 clean_env,
                 ..ExecConfig::default()
             };
-            let results = run_parallel_exec(&pool, &fork_ids, program, args, &cfg)?;
-            let any_failed = results.iter().any(|r| r.exit_code != 0);
+            let results = run_parallel_exec(&pool, &fork_ids, program, args, &cfg);
+            reap_cli_subreaper_descendants();
+            let results = results?;
+            let any_quota = results.iter().any(|r| r.quota_exceeded);
+            let any_failed = results.iter().any(|r| r.exit_code != 0 || r.timed_out);
             if json {
                 println!("{}", serde_json::to_string_pretty(&results).unwrap());
             } else {
                 for r in &results {
                     println!(
-                        "{}: exit={} ({:.1} ms)",
-                        r.fork_id, r.exit_code, r.elapsed_ms
+                        "{}: exit={} termination={:?} ({:.1} ms)",
+                        r.fork_id, r.exit_code, r.termination, r.elapsed_ms
                     );
                     if !r.stdout.is_empty() {
                         print!("{}", r.stdout);
@@ -328,7 +410,9 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                     }
                 }
             }
-            Ok(if any_failed {
+            Ok(if any_quota {
+                ExitCode::from(3)
+            } else if any_failed {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
@@ -473,6 +557,89 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                         );
                     } else {
                         println!("dropped checkpoint {label}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
+        Commands::Quota { action } => {
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+            match action {
+                QuotaCommands::Show { fork_id, json } => {
+                    let fid = ForkId(fork_id);
+                    let quota = pool.effective_quota(&fid)?;
+                    let usage = pool.check_quota(&fid)?;
+                    let breached = usage.breach.is_some();
+                    if json {
+                        let out = serde_json::json!({
+                            "fork_id": fid,
+                            "quota": quota,
+                            "usage": usage,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        println!(
+                            "{}: total={} alloc={} delta={} tmp={} ckpt={} files={} inodes={} breach={:?}",
+                            fid,
+                            usage.total_bytes,
+                            usage.allocated_bytes,
+                            usage.delta_bytes,
+                            usage.tmp_bytes,
+                            usage.checkpoint_bytes,
+                            usage.files,
+                            usage.inodes,
+                            usage.breach
+                        );
+                    }
+                    Ok(if breached {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+                QuotaCommands::Set {
+                    fork,
+                    clear,
+                    quota,
+                    json,
+                } => {
+                    let q = if clear {
+                        WorkspaceQuota::default()
+                    } else {
+                        quota.into_quota()
+                    };
+                    if let Some(fork_id) = fork {
+                        let fid = ForkId(fork_id);
+                        let override_opt = if clear { None } else { Some(q.clone()) };
+                        pool.set_fork_quota(&fid, override_opt)?;
+                        let effective = pool.effective_quota(&fid)?;
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "scope": "fork",
+                                    "fork_id": fid,
+                                    "quota": effective,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("updated quota for fork {fid}");
+                        }
+                    } else {
+                        pool.set_pool_quota(q.clone())?;
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "scope": "pool",
+                                    "quota": q,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("updated pool default quota");
+                        }
                     }
                     Ok(ExitCode::SUCCESS)
                 }

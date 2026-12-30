@@ -447,3 +447,136 @@ pub fn renameat2_exchange(
         Ok(ExchangeResult::Unsupported)
     }
 }
+
+#[cfg(target_os = "linux")]
+static SUBREAPER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enables Linux `PR_SET_CHILD_SUBREAPER` on the calling process so escaped `setsid(2)`
+/// descendants reparent here rather than PID 1.
+///
+/// Intended strictly for the `cow-wt exec` CLI binary (never invoked by library callers).
+/// Note: end-of-exec sweeping also terminates any intentional background daemons spawned by
+/// the command under this CLI process; long-running sessions should be aware of this boundary.
+pub fn enable_child_subreaper() {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `PR_SET_CHILD_SUBREAPER` takes a single non-zero integer flag argument.
+        let rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+        if rc == 0 {
+            SUBREAPER_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Periodically reaps any reparented zombie descendants without touching direct children
+/// tracked by `std::process::Child`. Active only when `enable_child_subreaper()` succeeded.
+pub fn reap_reparented_zombies_except(direct_pids: &HashSet<libc::pid_t>) {
+    #[cfg(target_os = "linux")]
+    {
+        if !SUBREAPER_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        for _ in 0..16 {
+            // SAFETY: `libc::siginfo_t` is a C POD struct zeroed before `waitid`.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `waitid(P_ALL, 0, ..., WEXITED | WNOWAIT | WNOHANG)` peeks without reaping.
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_ALL,
+                    0,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            // SAFETY: `info` was initialized by `waitid`.
+            let pid = unsafe { info.si_pid() };
+            if pid <= 0 || direct_pids.contains(&pid) {
+                break;
+            }
+            let mut status: libc::c_int = 0;
+            // SAFETY: `pid` is a zombie reparented descendant not tracked by any `Child` handle.
+            let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if reaped <= 0 {
+                break;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = direct_pids;
+    }
+}
+
+/// Terminates and reaps all remaining descendants reparented to this subreaper process via
+/// `/proc/self/task/*/children` (Linux only; no-op on non-Linux).
+pub fn kill_and_reap_subreaper_children() {
+    #[cfg(target_os = "linux")]
+    {
+        let my_pid = std::process::id() as libc::pid_t;
+        for _round in 0..5 {
+            let descendants = collect_linux_descendant_pids(my_pid);
+            if descendants.is_empty() {
+                break;
+            }
+            // Kill deepest descendants first, then parents.
+            for &pid in descendants.iter().rev() {
+                if pid > 1 && pid != my_pid {
+                    // SAFETY: `pid` is a descendant read from `/proc/<self>/task/*/children`.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            while std::time::Instant::now() < deadline {
+                let mut status: libc::c_int = 0;
+                // SAFETY: `waitpid(-1, &mut status, WNOHANG)` reaps any exited child without blocking.
+                let reaped = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                if reaped <= 0 {
+                    break;
+                }
+            }
+            if collect_linux_descendant_pids(my_pid).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_descendant_pids(root_pid: libc::pid_t) -> Vec<libc::pid_t> {
+    use std::collections::{HashSet, VecDeque};
+    let mut visited: HashSet<libc::pid_t> = HashSet::new();
+    let mut order: Vec<libc::pid_t> = Vec::new();
+    let mut queue: VecDeque<libc::pid_t> = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        let task_dir = if pid == root_pid {
+            std::path::PathBuf::from("/proc/self/task")
+        } else {
+            std::path::PathBuf::from(format!("/proc/{pid}/task"))
+        };
+        let Ok(rd) = std::fs::read_dir(&task_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let children_path = entry.path().join("children");
+            let Ok(txt) = std::fs::read_to_string(&children_path) else {
+                continue;
+            };
+            for tok in txt.split_whitespace() {
+                if let Ok(cpid) = tok.parse::<libc::pid_t>() {
+                    if cpid > 1 && visited.insert(cpid) {
+                        order.push(cpid);
+                        queue.push_back(cpid);
+                    }
+                }
+            }
+        }
+    }
+    order
+}

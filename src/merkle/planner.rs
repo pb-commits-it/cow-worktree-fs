@@ -288,6 +288,37 @@ pub(crate) fn plan_merge_locked(
             return Err(err);
         }
 
+        // Check per-fork workspace quota under already-held PoolLock so planner soundness holds.
+        match pool.check_quota_locked(lock, fid) {
+            Ok(usage) => {
+                if let Some(breach) = usage.breach {
+                    taint_fork(&mut tainted_sets, fid, ConflictKind::QuotaExceeded);
+                    self_tainted.insert(fid.clone());
+                    conflicts.push(ConflictDiagnostic {
+                        kind: ConflictKind::QuotaExceeded,
+                        path: PathBuf::new(),
+                        involved_forks: vec![fid.clone()],
+                        detail: format!(
+                            "quota exceeded ({:?}: observed {} > limit {})",
+                            breach.resource, breach.observed, breach.limit
+                        ),
+                    });
+                }
+            }
+            Err(err) if is_per_fork_scan_taint(&err) => {
+                taint_fork(&mut tainted_sets, fid, ConflictKind::ForkUnscannable);
+                self_tainted.insert(fid.clone());
+                conflicts.push(ConflictDiagnostic {
+                    kind: ConflictKind::ForkUnscannable,
+                    path: extract_error_path(&err),
+                    involved_forks: vec![fid.clone()],
+                    detail: err.to_string(),
+                });
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+
         // Check per-fork hardlink integrity violations.
         if !diff.violations.is_empty() {
             taint_fork(

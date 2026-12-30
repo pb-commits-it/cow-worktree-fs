@@ -184,6 +184,8 @@ pub(crate) fn checkpoint_create_locked(
     if pool.probe_strategy() == CowStrategy::HardlinkCow {
         pool.verify_hardlink_inodes_locked(lock, &mut state, &cur_base)?;
     }
+    // Fail closed if fork is already over quota before creating a checkpoint (never re-acquires PoolLock).
+    pool.enforce_quota_locked(lock, fork)?;
 
     let mut stack = load_stack_if_exists(pool.meta_dir(), fork.as_str())?.unwrap_or_default();
     if stack.next_seq == 0 {
@@ -261,6 +263,7 @@ pub(crate) fn checkpoint_create_locked(
     let tmp_snap_path = snaps_dir.join(&tmp_name);
     create_dir_0700(&tmp_snap_path)?;
 
+    let mut newly_created_objects: Vec<OsString> = Vec::new();
     let build_res = (|| -> Result<(usize, u64, usize), CowError> {
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;
@@ -312,13 +315,15 @@ pub(crate) fn checkpoint_create_locked(
                         } else {
                             modified_from_base += 1;
                             let obj_name = OsString::from(hex_root(&entry.blake3));
-                            ensure_object_stored(
+                            if ensure_object_stored(
                                 fork_fd.as_fd(),
                                 rel,
                                 objects_fd.as_fd(),
                                 &obj_name,
                                 entry.blake3,
-                            )?;
+                            )? {
+                                newly_created_objects.push(obj_name.clone());
+                            }
                             linkat_beneath_fd(
                                 objects_fd.as_fd(),
                                 &obj_name,
@@ -405,9 +410,21 @@ pub(crate) fn checkpoint_create_locked(
         Ok(counts) => counts,
         Err(e) => {
             let _ = backend::remove_tree_safe(&tmp_snap_path);
+            for obj_name in &newly_created_objects {
+                let _ = unlinkat_fd(objects_fd.as_fd(), obj_name, 0, &objects_dir);
+            }
             return Err(e);
         }
     };
+
+    // Enforce workspace quota (including newly stored `max_checkpoint_bytes`) before publishing.
+    if let Err(quota_err) = pool.enforce_quota_locked(lock, fork) {
+        let _ = backend::remove_tree_safe(&tmp_snap_path);
+        for obj_name in &newly_created_objects {
+            let _ = unlinkat_fd(objects_fd.as_fd(), obj_name, 0, &objects_dir);
+        }
+        return Err(quota_err);
+    }
 
     // Atomically publish snapshot dir, manifest JSON, and finally stack.json (with bottom-up fsync).
     renameat_fd(
@@ -1234,10 +1251,10 @@ fn ensure_object_stored(
     objects_fd: BorrowedFd<'_>,
     obj_name: &OsStr,
     expected_blake3: [u8; 32],
-) -> Result<(), CowError> {
+) -> Result<bool, CowError> {
     if let Ok(st) = fstatat_nofollow_fd(objects_fd, obj_name, rel) {
         if st.is_regular() && !st.is_writable() {
-            return Ok(());
+            return Ok(false);
         }
     }
     let mut src = open_regular_beneath_fd(fork_fd, rel)?;
@@ -1258,7 +1275,7 @@ fn ensure_object_stored(
         let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
         return Err(e);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn copy_and_verify_blake3<R: Read, W: Write>(

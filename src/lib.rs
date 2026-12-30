@@ -9,6 +9,7 @@ pub mod confinement;
 pub mod error;
 pub mod merkle;
 pub mod pool;
+pub mod quota;
 pub mod runner;
 pub(crate) mod sys;
 pub mod tx;
@@ -26,8 +27,10 @@ pub use merkle::{
 pub use pool::{
     ExternalHardlinkPolicy, ForkHandle, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,
 };
+pub use quota::{QuotaBreach, QuotaResource, QuotaUsage, WorkspaceQuota};
 pub use runner::{
-    parse_fork_selector, run_parallel_exec, ExecConfig, ExecResult, DEFAULT_MAX_OUTPUT_BYTES,
+    parse_fork_selector, run_parallel_exec, ExecConfig, ExecResult, ExecTermination,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PIPE_DRAIN_DEADLINE_MS, DEFAULT_QUOTA_POLL_MIN_MS,
 };
 pub use sys::PoolLock;
 pub use tx::{FaultMode, MergeError, MergeReceipt};
