@@ -1,12 +1,12 @@
 use crate::backend;
 use crate::confinement::{
     fstatat_nofollow_fd, mkdir_p_beneath_fd, open_dir_at_fd, open_dir_beneath_fd,
-    open_dir_root_nofollow, open_file_read_at_fd, read_dir_fd_entries, renameat_fd, unlinkat_fd,
-    validate_relative_path,
+    open_dir_root_nofollow, open_file_read_at_fd, read_dir_fd_entries, renameat_fd,
+    renameat_noreplace_fd, unlinkat_fd, validate_relative_path,
 };
 use crate::error::CowError;
 use crate::merkle::merge3::MergePlan;
-use crate::sys::sync_dir_fd;
+use crate::sys::{fchmod_dir_fd, sync_dir_fd};
 use crate::tx::stage::{
     persist_journal, stage_transaction, FileOpRecord, JournalRecord, JournalState,
 };
@@ -82,15 +82,15 @@ pub(crate) fn execute_atomic_plan(
             sync_touched_parents(root, &record)?;
             record.state = JournalState::Committed;
             persist_journal(&tx_dir, &record)?;
-            let upserts = record.file_ops.iter().filter(|op| !op.is_delete).count();
-            let deletes = record.file_ops.iter().filter(|op| op.is_delete).count()
-                + record.pre_mkdir_deletes.len();
+            let upserts = record.upsert_ops.len();
+            let deletes = record.delete_ops.len() + record.pre_mkdir_deletes.len();
+            let dirs_deleted = record.dirs_to_delete.len() + record.pre_upsert_dir_removals.len();
             Ok(CommitOutcome {
                 tx_dir,
                 files_upserted: upserts,
                 files_deleted: deletes,
                 dirs_created: record.dirs_to_create.len(),
-                dirs_deleted: record.dirs_to_delete.len(),
+                dirs_deleted,
             })
         }
         Err((err, true)) => Err(err),
@@ -100,6 +100,38 @@ pub(crate) fn execute_atomic_plan(
             Err(CowError::TransactionRolledBack(err.to_string()))
         }
     }
+}
+
+fn check_fault(fault: FaultMode, step: usize) -> Result<(), (CowError, bool)> {
+    match fault {
+        FaultMode::FailAtOp(k) if k == step => Err((
+            CowError::TransactionRolledBack(format!("injected failure at step {k}")),
+            false,
+        )),
+        FaultMode::CrashAtOp(k) if k == step => Err((
+            CowError::TransactionRolledBack(format!("simulated crash at step {k}")),
+            true,
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn collect_all_dir_removals_deepest_first(record: &JournalRecord) -> Vec<PathBuf> {
+    let mut set: BTreeSet<PathBuf> = BTreeSet::new();
+    for d in &record.dirs_to_delete {
+        set.insert(d.clone());
+    }
+    for d in &record.pre_upsert_dir_removals {
+        set.insert(d.clone());
+    }
+    let mut list: Vec<PathBuf> = set.into_iter().collect();
+    list.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    list
 }
 
 fn apply_record(
@@ -112,6 +144,7 @@ fn apply_record(
     let stage_fd = open_dir_root_nofollow(&tx_dir.join("stage")).map_err(|e| (e, false))?;
     let backup_fd = open_dir_root_nofollow(&tx_dir.join("backup")).map_err(|e| (e, false))?;
 
+    // Phase 1: pre_mkdir_deletes (file/symlink targets becoming directories).
     for op in &record.pre_mkdir_deletes {
         if op.had_original {
             let (parent_rel, leaf) = split_parent_leaf(&op.rel_path).map_err(|e| (e, false))?;
@@ -131,26 +164,16 @@ fn apply_record(
         }
     }
 
+    // Phase 2: dirs_to_create (shallowest-first).
     for rel_dir in &record.dirs_to_create {
         mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755).map_err(|e| (e, false))?;
     }
 
-    for (step, op) in record.file_ops.iter().enumerate() {
-        match fault {
-            FaultMode::FailAtOp(k) if k == step => {
-                return Err((
-                    CowError::TransactionRolledBack(format!("injected failure at step {k}")),
-                    false,
-                ));
-            }
-            FaultMode::CrashAtOp(k) if k == step => {
-                return Err((
-                    CowError::TransactionRolledBack(format!("simulated crash at step {k}")),
-                    true,
-                ));
-            }
-            _ => {}
-        }
+    // Phase 3: delete_ops (move deleted regular files and symlinks into backup/).
+    let mut step = 0usize;
+    for op in &record.delete_ops {
+        check_fault(fault, step)?;
+        step += 1;
 
         let (parent_rel, leaf) = split_parent_leaf(&op.rel_path).map_err(|e| (e, false))?;
         let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
@@ -166,8 +189,52 @@ fn apply_record(
             )
             .map_err(|e| (e, false))?;
         }
-        if !op.is_delete {
+    }
+
+    // Phase 4: dirs_to_delete ∪ pre_upsert_dir_removals (deepest-first).
+    let dir_removals = collect_all_dir_removals_deepest_first(record);
+    for rel_dir in &dir_removals {
+        let (parent_rel, leaf) = split_parent_leaf(rel_dir).map_err(|e| (e, false))?;
+        let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
+        if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
+            if stat.is_dir() {
+                unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir)
+                    .map_err(|e| (e, false))?;
+            }
+        }
+    }
+
+    // Phase 5: upsert_ops (regular files & symlinks, including dir->non-dir replacements).
+    for op in &record.upsert_ops {
+        check_fault(fault, step)?;
+        step += 1;
+
+        let (parent_rel, leaf) = split_parent_leaf(&op.rel_path).map_err(|e| (e, false))?;
+        let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
+        let op_name = OsString::from(format!("op-{}", op.index));
+
+        if op.had_original {
+            if fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path).is_ok() {
+                renameat_fd(
+                    parent_fd.as_fd(),
+                    leaf,
+                    backup_fd.as_fd(),
+                    &op_name,
+                    &op.rel_path,
+                )
+                .map_err(|e| (e, false))?;
+            }
             renameat_fd(
+                stage_fd.as_fd(),
+                &op_name,
+                parent_fd.as_fd(),
+                leaf,
+                &op.rel_path,
+            )
+            .map_err(|e| (e, false))?;
+        } else {
+            // Use RENAME_NOREPLACE so a concurrent creation at a new or flipped path fails closed.
+            renameat_noreplace_fd(
                 stage_fd.as_fd(),
                 &op_name,
                 parent_fd.as_fd(),
@@ -178,20 +245,13 @@ fn apply_record(
         }
     }
 
-    for rel_dir in &record.dirs_to_delete {
-        let (parent_rel, leaf) = split_parent_leaf(rel_dir).map_err(|e| (e, false))?;
-        let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
-        if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
-            if stat.is_dir() {
-                unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir)
-                    .map_err(|e| (e, false))?;
-            }
-        }
-    }
     Ok(())
 }
 
 /// Idempotently rolls back any partially applied transaction using held confined directory fds.
+///
+/// Supports both v0.2 invertible 5-phase journals (`version >= 2`) and legacy v0.1 journals
+/// (`version < 2` with `file_ops`) so upgrading right after a v0.1 crash restores backups cleanly.
 pub(crate) fn rollback_journal(
     root: &Path,
     tx_dir: &Path,
@@ -202,29 +262,76 @@ pub(crate) fn rollback_journal(
     let stage_fd = open_dir_root_nofollow(&tx_dir.join("stage"))?;
     let backup_fd = open_dir_root_nofollow(&tx_dir.join("backup"))?;
 
-    for rel_dir in record.dirs_to_delete.iter().rev() {
-        let _ = mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755)?;
+    if record.version < 2 && !record.file_ops.is_empty() {
+        // Legacy v0.1 Applying journal rollback: exact reverse of v0.1 apply order.
+        for rel_dir in record.dirs_to_delete.iter().rev() {
+            let _ = mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755)?;
+        }
+        for op in record.file_ops.iter().rev() {
+            restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
+        }
+        for rel_dir in record.dirs_to_create.iter().rev() {
+            remove_empty_dir_if_exists(root_fd.as_fd(), rel_dir)?;
+        }
+        for op in record.pre_mkdir_deletes.iter().rev() {
+            restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
+        }
+        return sync_touched_parents(root, record);
     }
 
-    for op in record.file_ops.iter().rev() {
+    // Strict-reverse v0.2 5-phase rollback (Phases 5 -> 4 -> 3 -> 2 -> 1).
+
+    // Reverse Phase 5: unlink placed upserts and restore displaced originals (`had_original == true`).
+    for op in record.upsert_ops.iter().rev() {
         restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
     }
 
-    for rel_dir in record.dirs_to_create.iter().rev() {
-        let (parent_rel, leaf) = split_parent_leaf(rel_dir)?;
-        if let Ok(parent_fd) = open_dir_beneath_fd(root_fd.as_fd(), parent_rel) {
-            if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
-                if stat.is_dir() {
-                    let _ = unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir);
-                }
+    // Reverse Phase 4 (part a): recreate removed directories shallowest-first with writable mode
+    // so Reverse Phase 3 can restore files inside them even if their original mode was read-only.
+    let mut dir_removals_shallowest = collect_all_dir_removals_deepest_first(record);
+    dir_removals_shallowest.reverse();
+    for rel_dir in &dir_removals_shallowest {
+        let _ = mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755)?;
+    }
+
+    // Reverse Phase 3: restore deleted regular files and symlinks from backup/.
+    for op in record.delete_ops.iter().rev() {
+        restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
+    }
+
+    // Reverse Phase 4 (part b): restore recorded original directory modes deepest-first.
+    let dir_removals_deepest = collect_all_dir_removals_deepest_first(record);
+    for rel_dir in &dir_removals_deepest {
+        if let Some(&orig_mode) = record.dir_modes.get(rel_dir) {
+            if let Ok(dir_fd) = open_dir_beneath_fd(root_fd.as_fd(), rel_dir) {
+                fchmod_dir_fd(&dir_fd, orig_mode & 0o777, rel_dir)?;
             }
         }
     }
 
+    // Reverse Phase 2: remove empty directories created by this transaction (deepest-first).
+    for rel_dir in record.dirs_to_create.iter().rev() {
+        remove_empty_dir_if_exists(root_fd.as_fd(), rel_dir)?;
+    }
+
+    // Reverse Phase 1: restore pre_mkdir_deletes from backup/.
     for op in record.pre_mkdir_deletes.iter().rev() {
         restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
     }
+
     sync_touched_parents(root, record)
+}
+
+fn remove_empty_dir_if_exists(root_fd: BorrowedFd<'_>, rel_dir: &Path) -> Result<(), CowError> {
+    let (parent_rel, leaf) = split_parent_leaf(rel_dir)?;
+    if let Ok(parent_fd) = open_dir_beneath_fd(root_fd, parent_rel) {
+        if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
+            if stat.is_dir() {
+                let _ = unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn restore_file_op_fd(
@@ -239,8 +346,10 @@ fn restore_file_op_fd(
     let staged_exists = fstatat_nofollow_fd(stage_fd, &op_name, &op.rel_path).is_ok();
     if !op.is_delete && !staged_exists {
         if let Ok(parent_fd) = open_dir_beneath_fd(root_fd, parent_rel) {
-            if fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path).is_ok() {
-                unlinkat_fd(parent_fd.as_fd(), leaf, 0, &op.rel_path)?;
+            if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path) {
+                if !stat.is_dir() {
+                    unlinkat_fd(parent_fd.as_fd(), leaf, 0, &op.rel_path)?;
+                }
             }
         }
     }
@@ -331,10 +440,22 @@ fn validate_record_paths(record: &JournalRecord) -> Result<(), CowError> {
     for p in &record.dirs_to_delete {
         validate_relative_path(p)?;
     }
+    for p in &record.pre_upsert_dir_removals {
+        validate_relative_path(p)?;
+    }
+    for p in record.dir_modes.keys() {
+        validate_relative_path(p)?;
+    }
     for op in &record.pre_mkdir_deletes {
         validate_relative_path(&op.rel_path)?;
     }
     for op in &record.file_ops {
+        validate_relative_path(&op.rel_path)?;
+    }
+    for op in &record.delete_ops {
+        validate_relative_path(&op.rel_path)?;
+    }
+    for op in &record.upsert_ops {
         validate_relative_path(&op.rel_path)?;
     }
     Ok(())
@@ -354,6 +475,8 @@ fn sync_touched_parents(root: &Path, record: &JournalRecord) -> Result<(), CowEr
     for op in record
         .file_ops
         .iter()
+        .chain(record.delete_ops.iter())
+        .chain(record.upsert_ops.iter())
         .chain(record.pre_mkdir_deletes.iter())
     {
         let parent = op.rel_path.parent().unwrap_or_else(|| Path::new(""));
@@ -363,14 +486,26 @@ fn sync_touched_parents(root: &Path, record: &JournalRecord) -> Result<(), CowEr
         .dirs_to_create
         .iter()
         .chain(record.dirs_to_delete.iter())
+        .chain(record.pre_upsert_dir_removals.iter())
     {
         let parent = rel_dir.parent().unwrap_or_else(|| Path::new(""));
         rel_parents.insert(parent.to_path_buf());
     }
+    let flipped_or_removed: BTreeSet<&Path> = record
+        .dirs_to_delete
+        .iter()
+        .chain(record.pre_upsert_dir_removals.iter())
+        .chain(record.dirs_to_create.iter())
+        .map(PathBuf::as_path)
+        .collect();
     for rel_parent in rel_parents {
         match open_dir_beneath_fd(root_fd.as_fd(), &rel_parent) {
             Ok(dir_fd) => sync_dir_fd(dir_fd.as_fd(), &rel_parent)?,
             Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(CowError::ConfinementViolation { .. })
+                if rel_parent
+                    .ancestors()
+                    .any(|a| !a.as_os_str().is_empty() && flipped_or_removed.contains(a)) => {}
             Err(e) => return Err(e),
         }
     }

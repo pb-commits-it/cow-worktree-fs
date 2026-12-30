@@ -10,7 +10,10 @@ use crate::merkle::manifest::{
     compute_merkle_root, hash_dir, hash_open_regular_file, ExternalHardlinkFinding, Manifest,
     ScanConfig, META_DIR_NAME,
 };
-use crate::merkle::{compute_diff, solve_nway, DiffStats, MergePlan, WorkspaceDiff};
+use crate::merkle::{
+    compute_diff, compute_plan_digest, solve_nway, DiffStats, MergePlan, MultiWorkspaceMergeReport,
+    WorkspaceDiff,
+};
 use crate::sys::{
     create_dir_0700, now_ns, probe_fs_ctime_ns, sync_dir_fd, wait_past_fs_tick, PoolLock,
     RACY_MTIME_MARGIN_NS,
@@ -107,6 +110,12 @@ impl PoolConfig {
         self.allow_submounts_in_forks = allow;
         self
     }
+}
+
+pub(crate) struct PreparedMerge {
+    pub plan: MergePlan,
+    pub fork_roots: BTreeMap<ForkId, String>,
+    pub unique_forks: Vec<ForkId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -454,12 +463,26 @@ impl WorkspacePool {
         Ok(diff)
     }
 
+    pub(crate) fn read_state_locked(&self, _lock: &PoolLock) -> Result<PoolState, CowError> {
+        read_json(&self.meta_dir.join("state.json"))
+    }
+
     pub(crate) fn diff_locked(
+        &self,
+        lock: &PoolLock,
+        fork: &ForkId,
+        include_ephemera: bool,
+    ) -> Result<(WorkspaceDiff, Vec<ExternalHardlinkFinding>), CowError> {
+        let (diff, _, ext) = self.diff_with_manifest_locked(lock, fork, include_ephemera)?;
+        Ok((diff, ext))
+    }
+
+    pub(crate) fn diff_with_manifest_locked(
         &self,
         _lock: &PoolLock,
         fork: &ForkId,
         include_ephemera: bool,
-    ) -> Result<(WorkspaceDiff, Vec<ExternalHardlinkFinding>), CowError> {
+    ) -> Result<(WorkspaceDiff, Manifest, Vec<ExternalHardlinkFinding>), CowError> {
         validate_fork_label(fork.as_str())?;
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
         let rec = state
@@ -504,7 +527,19 @@ impl WorkspacePool {
         };
         let ephemera = (!include_ephemera).then_some(&self.ephemera_set);
         let diff = compute_diff(&birth_base, &scan.manifest, ephemera, stats, violations);
-        Ok((diff, scan.external_hardlinks))
+        Ok((diff, scan.manifest, scan.external_hardlinks))
+    }
+
+    pub(crate) fn enforce_external_hardlinks_pub(
+        &self,
+        findings: &[ExternalHardlinkFinding],
+        include_ephemera: bool,
+    ) -> Result<(), CowError> {
+        self.enforce_external_hardlinks(findings, include_ephemera)
+    }
+
+    pub(crate) fn load_birth_base_pub(&self, birth_hex: &str) -> Result<Manifest, CowError> {
+        self.load_birth_base(birth_hex)
     }
 
     fn enforce_external_hardlinks(
@@ -553,7 +588,7 @@ impl WorkspacePool {
         self.base_manifest()
     }
 
-    fn verify_base_dir_against_watermark_locked(
+    pub(crate) fn verify_base_dir_against_watermark_locked(
         &self,
         _lock: &PoolLock,
         base: &Manifest,
@@ -697,6 +732,18 @@ impl WorkspacePool {
         Ok(state.forks.keys().cloned().map(ForkId).collect())
     }
 
+    /// Plans a multi-workspace 3-way merge across `forks`, returning a commutative conflict matrix,
+    /// sound Wave 1 `clean_subset` / `clean_plan`, informational Wave 2+ groupings, and a pinned
+    /// anti-TOCTOU `report_blake3` digest under a shared pool lock.
+    pub fn plan_merge(
+        &self,
+        forks: &[ForkId],
+        include_ephemera: bool,
+    ) -> Result<MultiWorkspaceMergeReport, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        crate::merkle::planner::plan_merge_locked(self, &lock, forks, include_ephemera)
+    }
+
     /// Computes a dry-run merge plan across `forks` without mutating the base workspace.
     pub fn merge_dry_run(
         &self,
@@ -719,9 +766,9 @@ impl WorkspacePool {
                 ]));
             }
         }
-        let (plan, _) =
+        let prepared =
             self.prepare_merge_plan_locked(&lock, &current_base, forks, include_ephemera)?;
-        Ok(plan)
+        Ok(prepared.plan)
     }
 
     pub(crate) fn prepare_merge_plan_locked(
@@ -730,18 +777,29 @@ impl WorkspacePool {
         current_base: &Manifest,
         forks: &[ForkId],
         include_ephemera: bool,
-    ) -> Result<(MergePlan, Vec<(ForkId, WorkspaceDiff)>), MergeError> {
+    ) -> Result<PreparedMerge, MergeError> {
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
-        let mut diffs = Vec::with_capacity(forks.len());
-        let mut stale_conflicts = Vec::new();
+        // Deduplicate fork IDs in deterministic sorted order.
+        let mut unique_set: BTreeSet<ForkId> = BTreeSet::new();
         for fid in forks {
+            validate_fork_label(fid.as_str())?;
+            unique_set.insert(fid.clone());
+        }
+        let unique_forks: Vec<ForkId> = unique_set.into_iter().collect();
+
+        let mut diffs = Vec::with_capacity(unique_forks.len());
+        let mut fork_roots: BTreeMap<ForkId, String> = BTreeMap::new();
+        let mut stale_conflicts = Vec::new();
+        for fid in &unique_forks {
             let rec = state
                 .forks
                 .get(fid.as_str())
                 .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
             let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
-            let (diff, ext_links) = self.diff_locked(lock, fid, include_ephemera)?;
+            let (diff, manifest, ext_links) =
+                self.diff_with_manifest_locked(lock, fid, include_ephemera)?;
             self.enforce_external_hardlinks(&ext_links, include_ephemera)?;
+            fork_roots.insert(fid.clone(), hex_root(&manifest.merkle_root));
             if birth_base.merkle_root != current_base.merkle_root {
                 collect_stale_base_conflicts(
                     fid,
@@ -762,7 +820,11 @@ impl WorkspacePool {
         if !root_conflicts.is_empty() {
             return Err(MergeError::Conflicts(root_conflicts));
         }
-        Ok((plan, diffs))
+        Ok(PreparedMerge {
+            plan,
+            fork_roots,
+            unique_forks,
+        })
     }
 
     /// Atomically merges non-conflicting deltas from `forks` into the base workspace.
@@ -786,6 +848,18 @@ impl WorkspacePool {
         include_ephemera: bool,
         fault: FaultMode,
     ) -> Result<MergeReceipt, MergeError> {
+        self.merge_atomic_with_plan_digest(forks, None, include_ephemera, fault)
+    }
+
+    /// Atomically merges `forks`, optionally requiring the live under-lock plan digest to equal
+    /// `expected_plan_digest` (from a prior `plan_merge` report) to eliminate plan->merge TOCTOU.
+    pub fn merge_atomic_with_plan_digest(
+        &self,
+        forks: &[ForkId],
+        expected_plan_digest: Option<&str>,
+        include_ephemera: bool,
+        fault: FaultMode,
+    ) -> Result<MergeReceipt, MergeError> {
         let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
@@ -800,7 +874,25 @@ impl WorkspacePool {
             }
         }
 
-        let (plan, _) = self.prepare_merge_plan_locked(&lock, &base, forks, include_ephemera)?;
+        let PreparedMerge {
+            plan,
+            fork_roots,
+            unique_forks,
+        } = self.prepare_merge_plan_locked(&lock, &base, forks, include_ephemera)?;
+        if let Some(expected_hex) = expected_plan_digest {
+            let observed = compute_plan_digest(
+                &hex_root(&base.merkle_root),
+                include_ephemera,
+                &fork_roots,
+                &plan,
+            );
+            if observed != expected_hex {
+                return Err(MergeError::Backend(CowError::CorruptedMetadata(format!(
+                    "merge plan digest mismatch: expected `{expected_hex}`, observed `{observed}` (workspace or fork state drifted since planning)"
+                ))));
+            }
+        }
+
         let tx_id = format!("tx-{}-{}", std::process::id(), now_ns());
         let outcome = execute_atomic_plan(&self.root, &self.meta_dir, &tx_id, &plan, fault)?;
 
@@ -817,7 +909,7 @@ impl WorkspacePool {
 
         Ok(MergeReceipt {
             tx_id,
-            forks_merged: forks.to_vec(),
+            forks_merged: unique_forks,
             files_upserted: outcome.files_upserted,
             files_deleted: outcome.files_deleted,
             dirs_created: outcome.dirs_created,
@@ -827,7 +919,7 @@ impl WorkspacePool {
     }
 }
 
-fn collect_stale_base_conflicts(
+pub(crate) fn collect_stale_base_conflicts(
     fid: &ForkId,
     birth_base: &Manifest,
     current_base: &Manifest,
@@ -928,6 +1020,37 @@ pub(crate) fn sync_base_after_commit(
         }
     }
 
+    // Phase 3: deletes (run BEFORE directory removals and upserts so dir->non-dir flips succeed).
+    for del in &plan.deletes {
+        if let Some(bfd) = base_fd.as_ref() {
+            remove_non_dir_beneath_if_exists(bfd.as_fd(), del)?;
+        }
+        base.entries.remove(del);
+    }
+
+    // Phase 4: dirs_to_delete ∪ pre_upsert_dir_removals (deepest-first).
+    let mut all_dir_removals: Vec<PathBuf> = plan
+        .dirs_to_delete
+        .iter()
+        .chain(plan.pre_upsert_dir_removals.iter())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    all_dir_removals.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    for del_dir in &all_dir_removals {
+        if let Some(bfd) = base_fd.as_ref() {
+            remove_dir_beneath_if_exists(bfd.as_fd(), del_dir)?;
+        }
+        base.entries.remove(del_dir);
+    }
+
+    // Phase 5: upserts (including dir->file and dir->symlink replacements).
     for upsert in &plan.upserts {
         let tracked_stat = match &upsert.meta.kind {
             EntryKind::Regular { .. } => {
@@ -984,20 +1107,6 @@ pub(crate) fn sync_base_after_commit(
                 blake3: upsert.meta.blake3,
             },
         );
-    }
-
-    for del in &plan.deletes {
-        if let Some(bfd) = base_fd.as_ref() {
-            remove_non_dir_beneath_if_exists(bfd.as_fd(), del)?;
-        }
-        base.entries.remove(del);
-    }
-
-    for del_dir in &plan.dirs_to_delete {
-        if let Some(bfd) = base_fd.as_ref() {
-            remove_dir_beneath_if_exists(bfd.as_fd(), del_dir)?;
-        }
-        base.entries.remove(del_dir);
     }
 
     base.merkle_root = compute_merkle_root(&base.entries);
@@ -1075,7 +1184,7 @@ fn rebuild_base_and_manifest(
     Ok(scan.manifest)
 }
 
-fn hex_root(root: &[u8; 32]) -> String {
+pub(crate) fn hex_root(root: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in root {
         use std::fmt::Write;

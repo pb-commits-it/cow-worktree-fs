@@ -1,7 +1,7 @@
-use clap::{Parser, Subcommand};
+use clap::{error::ErrorKind, Parser, Subcommand};
 use cow_worktree_fs::{
-    parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, ExecConfig, ForkId,
-    MergeError, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,
+    parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, ExecConfig, FaultMode,
+    ForkId, MergeError, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -69,12 +69,26 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Plan a multi-workspace 3-way merge, reporting conflict matrix, waves, and plan digest.
+    Plan {
+        /// Fork IDs to analyze (or omit / pass `--all` to plan across all active forks).
+        fork_ids: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        include_ephemera: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Atomically merge one or more forks using N-way 3-way conflict solving.
     Merge {
         #[arg(required = true)]
         fork_ids: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Require live under-lock plan digest to match a prior `cow-wt plan` `report_blake3`.
+        #[arg(long = "expect-plan")]
+        expect_plan: Option<String>,
         #[arg(long)]
         include_ephemera: bool,
         #[arg(long)]
@@ -109,7 +123,16 @@ struct ForkSummary {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => ExitCode::SUCCESS,
+                _ => ExitCode::from(64),
+            };
+        }
+    };
     match run(cli) {
         Ok(code) => code,
         Err(msg) => {
@@ -263,9 +286,45 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ExitCode::from(2)
             })
         }
+        Commands::Plan {
+            fork_ids,
+            all,
+            include_ephemera,
+            json,
+        } => {
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
+                .map_err(|e| e.to_string())?;
+            let targets: Vec<ForkId> = if all || fork_ids.is_empty() {
+                pool.list_forks().map_err(|e| e.to_string())?
+            } else {
+                fork_ids.into_iter().map(ForkId).collect()
+            };
+            let report = pool
+                .plan_merge(&targets, include_ephemera)
+                .map_err(|e| e.to_string())?;
+            let has_conflicts = !report.conflicts.is_empty() || !report.tainted_forks.is_empty();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "plan_blake3={} clean_subset={} waves={} conflicts={} tainted={}",
+                    report.report_blake3,
+                    report.clean_subset.len(),
+                    report.waves.len(),
+                    report.conflicts.len(),
+                    report.tainted_forks.len()
+                );
+            }
+            Ok(if has_conflicts {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
         Commands::Merge {
             fork_ids,
             dry_run,
+            expect_plan,
             include_ephemera,
             json,
         } => {
@@ -273,6 +332,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
             let ids: Vec<ForkId> = fork_ids.into_iter().map(ForkId).collect();
             if dry_run {
+                if let Some(expected) = expect_plan.as_deref() {
+                    let report = pool
+                        .plan_merge(&ids, include_ephemera)
+                        .map_err(|e| e.to_string())?;
+                    if report.report_blake3 != expected {
+                        return Err(format!(
+                            "merge plan digest mismatch: expected `{expected}`, observed `{}`",
+                            report.report_blake3
+                        ));
+                    }
+                }
                 match pool.merge_dry_run(&ids, include_ephemera) {
                     Ok(plan) => {
                         if json {
@@ -297,10 +367,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     Err(MergeError::Backend(e)) => return Err(e.to_string()),
                 }
             }
-            match pool.merge_atomic_with_options(
+            match pool.merge_atomic_with_plan_digest(
                 &ids,
+                expect_plan.as_deref(),
                 include_ephemera,
-                cow_worktree_fs::FaultMode::None,
+                FaultMode::None,
             ) {
                 Ok(receipt) => {
                     if json {

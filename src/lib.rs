@@ -15,7 +15,8 @@ pub mod tx;
 pub use bench::{run_benchmark, BenchConfig, BenchReport};
 pub use error::{CowError, SpecialFileKind, SpecialFilePolicy};
 pub use merkle::{
-    DiffStats, ExternalHardlinkFinding, Manifest, MergePlan, PlannedUpsert, WorkspaceDiff,
+    compute_plan_digest, ConflictDiagnostic, ConflictKind, DiffStats, ExternalHardlinkFinding,
+    Manifest, MergePlan, MergeWave, MultiWorkspaceMergeReport, PlannedUpsert, WorkspaceDiff,
 };
 pub use pool::{
     ExternalHardlinkPolicy, ForkHandle, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,

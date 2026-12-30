@@ -13,6 +13,13 @@ pub struct PlannedUpsert {
 }
 
 /// Deterministic, conflict-free execution plan produced by `solve_nway`.
+///
+/// Applied in a strictly invertible 5-phase order:
+/// 1. `pre_mkdir_deletes` (file/symlink targets becoming directories)
+/// 2. `dirs_to_create` (shallowest-first)
+/// 3. `deletes` (deleted regular files and symlinks, including descendants of dir->non-dir flips)
+/// 4. `dirs_to_delete ∪ pre_upsert_dir_removals` (deepest-first)
+/// 5. `upserts` (regular files and symlinks, including dir->non-dir replacements)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergePlan {
     pub pre_mkdir_deletes: Vec<PathBuf>,
@@ -20,6 +27,10 @@ pub struct MergePlan {
     pub upserts: Vec<PlannedUpsert>,
     pub deletes: Vec<PathBuf>,
     pub dirs_to_delete: Vec<PathBuf>,
+    /// Base directories being replaced by a regular file or symlink in `upserts`, removed in Phase 4
+    /// before Phase 5 places the replacement entry.
+    #[serde(default)]
+    pub pre_upsert_dir_removals: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +44,8 @@ enum ForkDelta {
 ///
 /// Output is strictly commutative (invariant to fork slice ordering) and detects
 /// `ModifyModify`, `ModifyDelete`, `AddAddDivergent`, `HardlinkInPlaceViolation`,
-/// and file-vs-directory (D/F) path collisions before any workspace write occurs.
+/// directory-delete vs descendant-add, and file-vs-directory (D/F) path collisions
+/// before any workspace write occurs.
 pub fn solve_nway(
     base: &Manifest,
     fork_diffs: &[(ForkId, WorkspaceDiff)],
@@ -76,6 +88,7 @@ pub fn solve_nway(
 
     let mut conflicts = Vec::new();
     let mut pre_mkdir_deletes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pre_upsert_dir_removals_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut dirs_create_set: BTreeSet<PathBuf> = BTreeSet::new();
     let mut dir_create_fork: BTreeMap<PathBuf, ForkId> = BTreeMap::new();
     let mut upserts: Vec<PlannedUpsert> = Vec::new();
@@ -144,6 +157,7 @@ pub fn solve_nway(
                 first_fid,
                 first_meta,
                 &mut pre_mkdir_deletes,
+                &mut pre_upsert_dir_removals_set,
                 &mut dirs_create_set,
                 &mut dir_create_fork,
                 &mut upserts,
@@ -171,6 +185,7 @@ pub fn solve_nway(
                 first_fid,
                 first_meta,
                 &mut pre_mkdir_deletes,
+                &mut pre_upsert_dir_removals_set,
                 &mut dirs_create_set,
                 &mut dir_create_fork,
                 &mut upserts,
@@ -197,6 +212,24 @@ pub fn solve_nway(
         }
     }
 
+    // Detect directory->non-dir replacement colliding with another fork creating that directory or a descendant.
+    let mut df_flagged = BTreeSet::new();
+    for flipped_dir in &pre_upsert_dir_removals_set {
+        if dirs_create_set.contains(flipped_dir) && df_flagged.insert(flipped_dir.clone()) {
+            let ours = upserts
+                .iter()
+                .find(|u| &u.path == flipped_dir)
+                .map(|u| u.meta.blake3)
+                .unwrap_or([0u8; 32]);
+            conflicts.push(MergeConflict::ModifyModify {
+                path: flipped_dir.clone(),
+                base: base.entries.get(flipped_dir).map(|m| m.blake3),
+                ours,
+                theirs: crate::merkle::manifest::hash_dir(),
+            });
+        }
+    }
+
     // Detect file-vs-directory (D/F) collisions in the projected merged tree.
     let mut projected: BTreeMap<PathBuf, (bool, [u8; 32])> = base
         .entries
@@ -212,6 +245,9 @@ pub fn solve_nway(
     for d in &dirs_delete_set {
         projected.remove(d);
     }
+    for d in &pre_upsert_dir_removals_set {
+        projected.remove(d);
+    }
     for d in &dirs_create_set {
         projected.insert(d.clone(), (true, crate::merkle::manifest::hash_dir()));
     }
@@ -222,7 +258,6 @@ pub fn solve_nway(
         );
     }
 
-    let mut df_flagged = BTreeSet::new();
     for (path, (_, child_hash)) in &projected {
         let mut cur = path.parent();
         while let Some(anc) = cur {
@@ -243,6 +278,34 @@ pub fn solve_nway(
         }
     }
 
+    // Also verify no planned dir deletion still has surviving descendants in the projected tree
+    // (e.g. fork A deletes `d` and `d/a`, while fork B keeps/adds a child or base still has another untouched child).
+    for del_dir in dirs_delete_set
+        .iter()
+        .chain(pre_upsert_dir_removals_set.iter())
+    {
+        if df_flagged.contains(del_dir) {
+            continue;
+        }
+        let has_surviving_child = projected
+            .keys()
+            .any(|p| p != del_dir && p.starts_with(del_dir));
+        if has_surviving_child {
+            df_flagged.insert(del_dir.clone());
+            conflicts.push(MergeConflict::ModifyDelete {
+                path: del_dir.clone(),
+                modified_by: dir_create_fork
+                    .get(del_dir)
+                    .cloned()
+                    .unwrap_or_else(|| ForkId("base".into())),
+                deleted_by: dir_delete_fork
+                    .get(del_dir)
+                    .cloned()
+                    .unwrap_or_else(|| ForkId("merge-plan".into())),
+            });
+        }
+    }
+
     if !conflicts.is_empty() {
         return Err(conflicts);
     }
@@ -256,6 +319,14 @@ pub fn solve_nway(
             .cmp(&a.components().count())
             .then_with(|| a.cmp(b))
     });
+    let mut pre_upsert_dir_removals: Vec<PathBuf> =
+        pre_upsert_dir_removals_set.into_iter().collect();
+    pre_upsert_dir_removals.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
 
     Ok(MergePlan {
         pre_mkdir_deletes: pre_mkdir_deletes.into_iter().collect(),
@@ -263,6 +334,7 @@ pub fn solve_nway(
         upserts,
         deletes,
         dirs_to_delete,
+        pre_upsert_dir_removals,
     })
 }
 
@@ -273,6 +345,7 @@ fn record_upsert(
     fork_id: &ForkId,
     meta: &EntryMeta,
     pre_mkdir_deletes: &mut BTreeSet<PathBuf>,
+    pre_upsert_dir_removals: &mut BTreeSet<PathBuf>,
     dirs_create: &mut BTreeSet<PathBuf>,
     dir_create_fork: &mut BTreeMap<PathBuf, ForkId>,
     upserts: &mut Vec<PlannedUpsert>,
@@ -288,6 +361,11 @@ fn record_upsert(
             .entry(path.to_path_buf())
             .or_insert_with(|| fork_id.clone());
     } else {
+        if let Some(base_m) = base.entries.get(path) {
+            if matches!(base_m.kind, EntryKind::Dir) {
+                pre_upsert_dir_removals.insert(path.to_path_buf());
+            }
+        }
         let mut cur = path.parent();
         while let Some(anc) = cur {
             if anc.as_os_str().is_empty() {

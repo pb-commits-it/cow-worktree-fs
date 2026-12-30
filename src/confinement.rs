@@ -847,6 +847,51 @@ pub fn renameat_fd(
     }
 }
 
+/// Atomically renames `(old_dir, old_name)` to `(new_dir, new_name)` without replacing an
+/// existing destination entry (`renameat2(..., RENAME_NOREPLACE)` on Linux, with fallback).
+pub fn renameat_noreplace_fd(
+    old_dir: BorrowedFd<'_>,
+    old_name: &OsStr,
+    new_dir: BorrowedFd<'_>,
+    new_name: &OsStr,
+    ctx: &Path,
+) -> Result<(), CowError> {
+    validate_single_component(old_name, ctx)?;
+    validate_single_component(new_name, ctx)?;
+    #[cfg(target_os = "linux")]
+    {
+        let cold = os_to_cstring(old_name, ctx)?;
+        let cnew = os_to_cstring(new_name, ctx)?;
+        // SAFETY: `old_dir` and `new_dir` are valid open directory fds; names are NUL-terminated.
+        let rc = unsafe {
+            libc::renameat2(
+                old_dir.as_raw_fd(),
+                cold.as_ptr(),
+                new_dir.as_raw_fd(),
+                cnew.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            return Err(CowError::io(ctx, err));
+        }
+    }
+    if fstatat_nofollow_fd(new_dir, new_name, ctx).is_ok() {
+        return Err(CowError::io(
+            ctx,
+            io::Error::from_raw_os_error(libc::EEXIST),
+        ));
+    }
+    renameat_fd(old_dir, old_name, new_dir, new_name, ctx)
+}
+
 /// Unlinks `name` beneath `dir` via `unlinkat(2)` (`flags = 0` for non-dir, `AT_REMOVEDIR` for dir).
 pub fn unlinkat_fd(
     dir: BorrowedFd<'_>,

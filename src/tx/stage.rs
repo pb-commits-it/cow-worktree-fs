@@ -8,7 +8,7 @@ use crate::merkle::merge3::MergePlan;
 use crate::sys::{create_dir_0700, sync_dir_fd};
 use crate::EntryKind;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -36,11 +36,29 @@ pub(crate) struct JournalRecord {
     #[serde(default)]
     pub pre_mkdir_deletes: Vec<FileOpRecord>,
     pub dirs_to_create: Vec<PathBuf>,
+    /// Legacy v0.1 combined ops list (retained for seamless crash recovery of v0.1 `Applying` journals).
+    #[serde(default)]
     pub file_ops: Vec<FileOpRecord>,
     pub dirs_to_delete: Vec<PathBuf>,
+    /// Journal format version (`0`/`1` = v0.1 legacy order; `2` = v0.2 invertible 5-phase order).
+    #[serde(default)]
+    pub version: u32,
+    /// Phase 3 file/symlink deletions (run before directory removals and upserts in v0.2).
+    #[serde(default)]
+    pub delete_ops: Vec<FileOpRecord>,
+    /// Phase 4 directories being replaced by non-directories in Phase 5 (`dir -> file`/`symlink`).
+    #[serde(default)]
+    pub pre_upsert_dir_removals: Vec<PathBuf>,
+    /// Original Unix mode bits for directories removed in Phase 4 so rollback restores modes verbatim.
+    #[serde(default)]
+    pub dir_modes: BTreeMap<PathBuf, u32>,
+    /// Phase 5 regular-file and symlink upserts (run after deletes and directory removals in v0.2).
+    #[serde(default)]
+    pub upsert_ops: Vec<FileOpRecord>,
 }
 
-/// Validates target paths, stages files with BLAKE3 verification + mode preservation + `fsync`.
+/// Validates target paths, stages files with BLAKE3 verification + mode preservation + `fsync`,
+/// and records an invertible 5-phase `JournalRecord` (`version = 2`).
 pub(crate) fn stage_transaction(
     root: &Path,
     meta_dir: &Path,
@@ -63,8 +81,15 @@ pub(crate) fn stage_transaction(
         .iter()
         .map(PathBuf::as_path)
         .collect();
+    let pre_upsert_dir_set: BTreeSet<&Path> = plan
+        .pre_upsert_dir_removals
+        .iter()
+        .map(PathBuf::as_path)
+        .collect();
 
     let mut next_idx = 0usize;
+
+    // Phase 1: pre_mkdir_deletes (file/symlink targets becoming directories).
     let mut pre_mkdir_deletes = Vec::new();
     for del_path in &plan.pre_mkdir_deletes {
         validate_relative_path(del_path)?;
@@ -79,6 +104,7 @@ pub(crate) fn stage_transaction(
         next_idx += 1;
     }
 
+    // Phase 2: dirs_to_create (shallowest-first).
     let mut dirs_to_create = Vec::new();
     for rel_dir in &plan.dirs_to_create {
         validate_relative_path(rel_dir)?;
@@ -98,7 +124,51 @@ pub(crate) fn stage_transaction(
         }
     }
 
-    let mut file_ops = Vec::new();
+    // Phase 3: delete_ops (files/symlinks deleted, including descendants of dir -> non-dir flips).
+    let mut delete_ops = Vec::new();
+    for del_path in &plan.deletes {
+        validate_relative_path(del_path)?;
+        reject_symlink_ancestors_fd(root_fd.as_fd(), del_path, &pre_mkdir_set)?;
+        let had_original = fstatat_beneath_fd(root_fd.as_fd(), del_path)?.is_some();
+        let idx = next_idx;
+        next_idx += 1;
+        delete_ops.push(FileOpRecord {
+            index: idx,
+            rel_path: del_path.clone(),
+            is_delete: true,
+            had_original,
+        });
+    }
+
+    // Phase 4: dirs_to_delete ∪ pre_upsert_dir_removals with recorded original modes for rollback.
+    let mut dirs_to_delete = Vec::new();
+    let mut pre_upsert_dir_removals = Vec::new();
+    let mut dir_modes: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    for rel_dir in &plan.dirs_to_delete {
+        validate_relative_path(rel_dir)?;
+        reject_symlink_ancestors_fd(root_fd.as_fd(), rel_dir, &pre_mkdir_set)?;
+        if let Some(stat) = fstatat_beneath_fd(root_fd.as_fd(), rel_dir)? {
+            if stat.is_dir() {
+                dir_modes.insert(rel_dir.clone(), stat.mode & 0o777);
+            }
+        }
+        dirs_to_delete.push(rel_dir.clone());
+    }
+    for rel_dir in &plan.pre_upsert_dir_removals {
+        validate_relative_path(rel_dir)?;
+        reject_symlink_ancestors_fd(root_fd.as_fd(), rel_dir, &pre_mkdir_set)?;
+        if let Some(stat) = fstatat_beneath_fd(root_fd.as_fd(), rel_dir)? {
+            if stat.is_dir() {
+                dir_modes.insert(rel_dir.clone(), stat.mode & 0o777);
+            }
+        }
+        pre_upsert_dir_removals.push(rel_dir.clone());
+    }
+
+    // Phase 5: upsert_ops (staged regular files & symlinks).
+    // Any path in `pre_upsert_dir_removals` gets `had_original = false` explicitly because Phase 4
+    // removes the old directory before Phase 5 places the replacement file or symlink.
+    let mut upsert_ops = Vec::new();
     for upsert in &plan.upserts {
         validate_relative_path(&upsert.path)?;
         reject_symlink_ancestors_fd(root_fd.as_fd(), &upsert.path, &pre_mkdir_set)?;
@@ -130,17 +200,21 @@ pub(crate) fn stage_transaction(
             }
             EntryKind::Dir => continue,
         }
-        let had_original = match fstatat_beneath_fd(root_fd.as_fd(), &upsert.path) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(CowError::ConfinementViolation { .. })
-                if has_ancestor_in(&upsert.path, &pre_mkdir_set) =>
-            {
-                false
+        let had_original = if pre_upsert_dir_set.contains(upsert.path.as_path()) {
+            false
+        } else {
+            match fstatat_beneath_fd(root_fd.as_fd(), &upsert.path) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(CowError::ConfinementViolation { .. })
+                    if has_ancestor_in(&upsert.path, &pre_mkdir_set) =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
-        file_ops.push(FileOpRecord {
+        upsert_ops.push(FileOpRecord {
             index: idx,
             rel_path: upsert.path.clone(),
             is_delete: false,
@@ -148,34 +222,18 @@ pub(crate) fn stage_transaction(
         });
     }
 
-    for del_path in &plan.deletes {
-        validate_relative_path(del_path)?;
-        reject_symlink_ancestors_fd(root_fd.as_fd(), del_path, &pre_mkdir_set)?;
-        let had_original = fstatat_beneath_fd(root_fd.as_fd(), del_path)?.is_some();
-        let idx = next_idx;
-        next_idx += 1;
-        file_ops.push(FileOpRecord {
-            index: idx,
-            rel_path: del_path.clone(),
-            is_delete: true,
-            had_original,
-        });
-    }
-
-    let mut dirs_to_delete = Vec::new();
-    for rel_dir in &plan.dirs_to_delete {
-        validate_relative_path(rel_dir)?;
-        reject_symlink_ancestors_fd(root_fd.as_fd(), rel_dir, &pre_mkdir_set)?;
-        dirs_to_delete.push(rel_dir.clone());
-    }
-
     let record = JournalRecord {
         tx_id: tx_id.to_string(),
         state: JournalState::Prepared,
         pre_mkdir_deletes,
         dirs_to_create,
-        file_ops,
+        file_ops: Vec::new(),
         dirs_to_delete,
+        version: 2,
+        delete_ops,
+        pre_upsert_dir_removals,
+        dir_modes,
+        upsert_ops,
     };
     persist_journal(tx_dir, &record)?;
     sync_dir_fd(stage_fd.as_fd(), &stage_dir)?;
