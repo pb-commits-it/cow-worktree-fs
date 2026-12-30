@@ -1,0 +1,88 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// Policy for non-regular special filesystem entries (FIFOs, sockets, devices).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecialFilePolicy {
+    /// Reject special files with `CowError::UnsupportedSpecialFile`.
+    #[default]
+    Reject,
+    /// Skip special files without opening or cloning them.
+    Skip,
+}
+
+/// Kind of unsupported special file encountered during traversal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecialFileKind {
+    Fifo,
+    Socket,
+    BlockDevice,
+    CharDevice,
+    Other,
+}
+
+/// Error type returned by workspace pool, backend, confinement, and journal operations.
+#[derive(Debug, Error)]
+pub enum CowError {
+    #[error("invalid fork label `{0}`: must be 1..=64 ASCII [A-Za-z0-9._-], not starting with '.' or '-'")]
+    InvalidForkLabel(String),
+
+    #[error("invalid relative path `{0}`")]
+    InvalidPath(PathBuf),
+
+    #[error("fork `{0}` already exists")]
+    ForkAlreadyExists(String),
+
+    #[error("fork `{0}` not found")]
+    ForkNotFound(String),
+
+    #[error("symlink `{path}` escapes workspace root via target `{target}`")]
+    SymlinkEscape { path: PathBuf, target: String },
+
+    #[error("unsupported special file `{path}` ({kind:?})")]
+    UnsupportedSpecialFile {
+        path: PathBuf,
+        kind: SpecialFileKind,
+    },
+
+    #[error("path confinement violation at `{path}`: {reason}")]
+    ConfinementViolation { path: PathBuf, reason: String },
+
+    #[error("resource limit exceeded: {0}")]
+    LimitExceeded(String),
+
+    #[error("invalid ephemera glob `{pattern}`: {message}")]
+    InvalidGlob { pattern: String, message: String },
+
+    #[error("hardlink base inode {base_ino} mutated in place at `{path}`")]
+    HardlinkInPlaceViolation { path: PathBuf, base_ino: u64 },
+
+    #[error("requested strategy {0:?} is unsupported on this filesystem")]
+    UnsupportedStrategy(crate::CowStrategy),
+
+    #[error("workspace root `{0}` does not exist or is not a directory")]
+    InvalidWorkspaceRoot(PathBuf),
+
+    #[error("corrupted workspace metadata: {0}")]
+    CorruptedMetadata(String),
+
+    #[error("atomic transaction rollback triggered: {0}")]
+    TransactionRolledBack(String),
+
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl CowError {
+    pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+}

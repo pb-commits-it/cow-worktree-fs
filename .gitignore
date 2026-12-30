@@ -1,0 +1,7 @@
+/target/
+/.toolchain/
+/.cow-wt/
+.DS_Store
+*.swp
+*.swo
+*.tmp

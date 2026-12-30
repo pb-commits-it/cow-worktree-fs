@@ -1,0 +1,39 @@
+[package]
+name = "cow-worktree-fs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Zero-FUSE, zero-daemon Copy-on-Write speculative workspace engine with BLAKE3 Merkle diffing and atomic renameat rollback"
+repository = "https://github.com/pb-commits-it/cow-worktree-fs"
+keywords = ["cow", "worktree", "clonefile", "ficlone", "blake3"]
+categories = ["filesystem", "development-tools", "command-line-utilities"]
+
+[lib]
+name = "cow_worktree_fs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cow-wt"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.5"
+bstr = { version = "1.11", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+globset = "0.4"
+libc = "0.2"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.6"
+tempfile = "3.15"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
