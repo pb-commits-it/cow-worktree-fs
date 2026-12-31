@@ -4,6 +4,7 @@
 
 pub mod backend;
 pub mod bench;
+pub mod checkpoint;
 pub mod confinement;
 pub mod error;
 pub mod merkle;
@@ -13,6 +14,10 @@ pub(crate) mod sys;
 pub mod tx;
 
 pub use bench::{run_benchmark, BenchConfig, BenchReport};
+pub use checkpoint::{
+    validate_checkpoint_label, CheckpointFaultMode, CheckpointMeta, CheckpointRollbackReceipt,
+    MAX_CHECKPOINTS_PER_FORK,
+};
 pub use error::{CowError, SpecialFileKind, SpecialFilePolicy};
 pub use merkle::{
     compute_plan_digest, ConflictDiagnostic, ConflictKind, DiffStats, ExternalHardlinkFinding,

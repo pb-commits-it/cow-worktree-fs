@@ -296,3 +296,154 @@ pub fn detect_fs_type(path: &Path) -> String {
         "unix".to_string()
     }
 }
+
+/// Per-fork advisory `flock` lease stored at `<meta_dir>/leases/<fork_id>.lock`.
+///
+/// Active `exec` sessions hold a shared lease (`LOCK_SH`); destructive mutators (`checkpoint_rollback`,
+/// `checkpoint_drop`, `discard_batch`) attempt a non-blocking exclusive lease (`LOCK_EX | LOCK_NB`)
+/// and fail closed with `CowError::ForkBusy` unless `--force` is specified. OS kernels release `flock`
+/// leases automatically on process exit or crash.
+pub struct ForkLease {
+    _file: File,
+}
+
+impl ForkLease {
+    fn open_lease_file(
+        meta_dir: &Path,
+        fork_id: &str,
+    ) -> Result<(File, std::path::PathBuf), CowError> {
+        let leases_dir = meta_dir.join("leases");
+        create_dir_0700(&leases_dir)?;
+        let path = leases_dir.join(format!("{fork_id}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| CowError::io(&path, e))?;
+        Ok((file, path))
+    }
+
+    /// Acquires a shared (`LOCK_SH`) lease for the lifetime of an active `exec` session.
+    pub fn acquire_shared_exec(meta_dir: &Path, fork_id: &str) -> Result<Self, CowError> {
+        let (file, path) = Self::open_lease_file(meta_dir, fork_id)?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(CowError::io(path, err));
+        }
+    }
+
+    /// Attempts a non-blocking shared (`LOCK_SH | LOCK_NB`) lease (used by `checkpoint_create`
+    /// so an agent can checkpoint itself inside `cow-wt exec` while excluding exclusive mutators).
+    pub fn try_acquire_shared(meta_dir: &Path, fork_id: &str) -> Result<Self, CowError> {
+        let (file, path) = Self::open_lease_file(meta_dir, fork_id)?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(CowError::ForkBusy(fork_id.to_string()));
+            }
+            return Err(CowError::io(path, err));
+        }
+    }
+
+    /// Attempts a non-blocking exclusive (`LOCK_EX | LOCK_NB`) idle lease, returning
+    /// `CowError::ForkBusy` immediately if any `exec` or snapshot currently holds a lease.
+    pub fn try_acquire_exclusive_idle(meta_dir: &Path, fork_id: &str) -> Result<Self, CowError> {
+        let (file, path) = Self::open_lease_file(meta_dir, fork_id)?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Err(CowError::ForkBusy(fork_id.to_string()));
+            }
+            return Err(CowError::io(path, err));
+        }
+    }
+}
+
+impl Drop for ForkLease {
+    fn drop(&mut self) {
+        // Explicitly release the open-file-description flock before closing `_file` so a
+        // concurrently `fork(2)`ed pre-`execve(2)` child in another thread cannot prolong the lease
+        // and trigger a spurious `ForkBusy` on an immediate subsequent non-blocking acquisition.
+        loop {
+            // SAFETY: `self._file.as_raw_fd()` is a valid open file descriptor owned by this guard.
+            let rc = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+}
+
+/// Result of attempting Linux `renameat2(..., RENAME_EXCHANGE)`.
+pub enum ExchangeResult {
+    /// Atomically exchanged both entries with zero missing-directory window.
+    Exchanged,
+    /// Host OS or filesystem does not support `RENAME_EXCHANGE`; caller should fall back to 2-step rename.
+    Unsupported,
+}
+
+/// Attempts an atomic directory exchange via `renameat2(dir_fd, a, dir_fd, b, RENAME_EXCHANGE)` on Linux.
+pub fn renameat2_exchange(
+    dir_fd: BorrowedFd<'_>,
+    name_a: &OsStr,
+    name_b: &OsStr,
+    ctx: &Path,
+) -> Result<ExchangeResult, CowError> {
+    #[cfg(target_os = "linux")]
+    {
+        let ca = os_to_cstring(name_a, ctx)?;
+        let cb = os_to_cstring(name_b, ctx)?;
+        // SAFETY: `dir_fd` is an open directory fd and `ca`/`cb` are valid NUL-terminated names.
+        let rc = unsafe {
+            libc::renameat2(
+                dir_fd.as_raw_fd(),
+                ca.as_ptr(),
+                dir_fd.as_raw_fd(),
+                cb.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if rc == 0 {
+            return Ok(ExchangeResult::Exchanged);
+        }
+        let err = io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            return Ok(ExchangeResult::Unsupported);
+        }
+        Err(CowError::io(ctx, err))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir_fd, name_a, name_b, ctx);
+        Ok(ExchangeResult::Unsupported)
+    }
+}

@@ -174,6 +174,8 @@ fn run_single_fork(
     args: &[String],
     cfg: &ExecConfig,
 ) -> Result<ExecResult, CowError> {
+    let _lease =
+        crate::sys::ForkLease::acquire_shared_exec(handle.meta_dir(), handle.id().as_str())?;
     fs::create_dir_all(handle.tmp_dir()).map_err(|e| CowError::io(handle.tmp_dir(), e))?;
     let _ = fs::set_permissions(handle.tmp_dir(), fs::Permissions::from_mode(0o700));
 

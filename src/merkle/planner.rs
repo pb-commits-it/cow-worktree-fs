@@ -202,10 +202,10 @@ pub(crate) fn plan_merge_locked(
     let mut tainted_sets: BTreeMap<ForkId, BTreeSet<ConflictKind>> = BTreeMap::new();
     let mut fork_merkle_roots: BTreeMap<ForkId, String> = BTreeMap::new();
 
-    // 1. Read-only HardlinkCow base integrity check: fail closed with empty clean_subset on tamper.
+    // 1. Read-only HardlinkCow live + retired base inode verification: fail closed with empty clean_subset on tamper.
     if pool.probe_strategy() == CowStrategy::HardlinkCow {
-        if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = pool
-            .verify_base_dir_against_watermark_locked(lock, &current_base, state.last_link_ctime_ns)
+        if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
+            pool.verify_hardlink_inodes_readonly_locked(lock, &state, &current_base)
         {
             for fid in &ordered_forks {
                 taint_fork(

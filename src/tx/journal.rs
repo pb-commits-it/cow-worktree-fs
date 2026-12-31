@@ -364,19 +364,26 @@ fn restore_file_op_fd(
     Ok(())
 }
 
-/// Recovers any incomplete transactions found under `.cow-wt/tx/` on pool open,
-/// validating all paths stored in `journal.json` before touching disk.
+/// Recovers any incomplete transactions found under `.cow-wt/tx/` on pool open:
+/// 1. Checkpoint rollback journals (`rollback.json`) are recovered FIRST (before merge journals).
+/// 2. Merge journals (`journal.json`) are recovered with full path validation.
+/// 3. Orphan `.tmp-*` and unreferenced checkpoint snaps/manifests/objects are garbage-collected
+///    fail-closed (aborting if `stack.json` or any referenced manifest is corrupt).
 pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Result<bool, CowError> {
     let tx_root = meta_dir.join("tx");
     let tx_root_fd = match open_dir_root_nofollow(&tx_root) {
         Ok(fd) => fd,
         Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            crate::checkpoint::gc_all_checkpoint_orphans(meta_dir)?;
             return Ok(false);
         }
         Err(e) => return Err(e),
     };
     let mut recovered_committed = false;
     let names = read_dir_fd_entries(tx_root_fd.as_fd(), &tx_root)?;
+
+    // Pass 1: Recover checkpoint rollback journals (`rollback.json`) BEFORE merge journals.
+    let mut remaining_dirs = Vec::new();
     for name in names {
         let tx_dir = tx_root.join(&name);
         let stat = match fstatat_nofollow_fd(tx_root_fd.as_fd(), &name, &tx_dir) {
@@ -390,6 +397,49 @@ pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Resu
             continue;
         }
         let tx_dir_fd = open_dir_at_fd(tx_root_fd.as_fd(), &name, &tx_dir)?;
+        let rpath = tx_dir.join("rollback.json");
+        let r_exists =
+            match fstatat_nofollow_fd(tx_dir_fd.as_fd(), OsStr::new("rollback.json"), &rpath) {
+                Ok(s) if s.is_regular() => true,
+                Ok(_) => {
+                    return Err(CowError::ConfinementViolation {
+                        path: rpath,
+                        reason: "rollback.json is not a regular file".to_string(),
+                    });
+                }
+                Err(CowError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+        if r_exists {
+            let mut rf =
+                open_file_read_at_fd(tx_dir_fd.as_fd(), OsStr::new("rollback.json"), &rpath)?;
+            let mut raw = Vec::new();
+            rf.read_to_end(&mut raw)
+                .map_err(|e| CowError::io(&rpath, e))?;
+            let journal: crate::checkpoint::CheckpointRollbackJournal =
+                serde_json::from_slice(&raw).map_err(|e| {
+                    CowError::CorruptedMetadata(format!("{}: {e}", rpath.display()))
+                })?;
+            crate::checkpoint::recover_checkpoint_rollback_journal(meta_dir, &tx_dir, &journal)?;
+        } else {
+            remaining_dirs.push(name);
+        }
+    }
+
+    // Pass 2: Recover merge journals (`journal.json`).
+    for name in remaining_dirs {
+        let tx_dir = tx_root.join(&name);
+        let tx_dir_fd = match open_dir_at_fd(tx_root_fd.as_fd(), &name, &tx_dir) {
+            Ok(fd) => fd,
+            Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let jpath = tx_dir.join("journal.json");
         let j_exists =
             match fstatat_nofollow_fd(tx_dir_fd.as_fd(), OsStr::new("journal.json"), &jpath) {
@@ -430,6 +480,9 @@ pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Resu
             }
         }
     }
+
+    // Pass 3: Fail-closed GC of orphan `.tmp-*` dirs and unreferenced checkpoint artifacts.
+    crate::checkpoint::gc_all_checkpoint_orphans(meta_dir)?;
     Ok(recovered_committed)
 }
 

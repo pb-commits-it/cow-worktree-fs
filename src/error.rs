@@ -38,6 +38,18 @@ pub enum CowError {
     #[error("fork `{0}` not found")]
     ForkNotFound(String),
 
+    #[error("fork `{0}` is busy with an active exec lease (pass --force to override)")]
+    ForkBusy(String),
+
+    #[error("invalid checkpoint label `{0}`: must be 1..=64 ASCII [A-Za-z0-9._-], not starting with '.' or '-'")]
+    InvalidCheckpointLabel(String),
+
+    #[error("checkpoint `{label}` already exists on fork `{fork_id}`")]
+    CheckpointAlreadyExists { fork_id: String, label: String },
+
+    #[error("checkpoint `{label}` not found on fork `{fork_id}`")]
+    CheckpointNotFound { fork_id: String, label: String },
+
     #[error("symlink `{path}` escapes workspace root via target `{target}`")]
     SymlinkEscape { path: PathBuf, target: String },
 

@@ -1,7 +1,8 @@
 use clap::{error::ErrorKind, Parser, Subcommand};
 use cow_worktree_fs::{
-    parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, ExecConfig, FaultMode,
-    ForkId, MergeError, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,
+    parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, CheckpointFaultMode,
+    CowError, ExecConfig, FaultMode, ForkId, MergeError, PoolConfig, WorkspacePool,
+    DEFAULT_EPHEMERA_GLOBS,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -80,6 +81,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage stackable per-fork checkpoints and durable atomic rollbacks.
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointCommands,
+    },
     /// Atomically merge one or more forks using N-way 3-way conflict solving.
     Merge {
         #[arg(required = true)]
@@ -99,6 +105,9 @@ enum Commands {
         fork_ids: Vec<String>,
         #[arg(long)]
         all: bool,
+        /// Override active exec busy leases (or force-discard tainted hardlink forks).
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -115,11 +124,82 @@ enum Commands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum CheckpointCommands {
+    /// Create a named checkpoint on a fork.
+    Create {
+        fork_id: String,
+        label: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List checkpoints on a fork in creation order.
+    List {
+        fork_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically roll back a fork to a prior checkpoint (pruning newer checkpoints).
+    Rollback {
+        fork_id: String,
+        label: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Drop a single checkpoint from a fork and garbage-collect unreferenced objects.
+    Drop {
+        fork_id: String,
+        label: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct ForkSummary {
     id: String,
     path: PathBuf,
     strategy: cow_worktree_fs::CowStrategy,
+}
+
+struct CliErr {
+    code: u8,
+    message: String,
+}
+
+impl From<CowError> for CliErr {
+    fn from(err: CowError) -> Self {
+        let code = match &err {
+            CowError::HardlinkInPlaceViolation { .. } => 2,
+            CowError::ForkBusy(_) => 4,
+            _ => 1,
+        };
+        Self {
+            code,
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<String> for CliErr {
+    fn from(message: String) -> Self {
+        Self { code: 1, message }
+    }
+}
+
+impl From<&str> for CliErr {
+    fn from(message: &str) -> Self {
+        Self {
+            code: 1,
+            message: message.to_string(),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -135,14 +215,14 @@ fn main() -> ExitCode {
     };
     match run(cli) {
         Ok(code) => code,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::from(1)
+        Err(err) => {
+            eprintln!("error: {}", err.message);
+            ExitCode::from(err.code)
         }
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode, String> {
+fn run(cli: Cli) -> Result<ExitCode, CliErr> {
     match cli.command {
         Commands::Init {
             ephemera_glob,
@@ -160,8 +240,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     .collect(),
             };
             let cfg = PoolConfig::default().with_ephemera_globs(globs.clone());
-            let pool = WorkspacePool::open_or_init(&cli.root, cfg).map_err(|e| e.to_string())?;
-            let manifest = pool.base_manifest().map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, cfg)?;
+            let manifest = pool.base_manifest()?;
             if json {
                 let out = serde_json::json!({
                     "root": pool.root(),
@@ -186,13 +266,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             json,
         } => {
             if count == 0 || count > 256 {
-                return Err(format!("count must be in 1..=256, got {count}"));
+                return Err(format!("count must be in 1..=256, got {count}").into());
             }
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let labels: Vec<String> = (0..count).map(|i| format!("{prefix}-{i}")).collect();
             let t0 = Instant::now();
-            let handles = pool.fork_batch(&labels).map_err(|e| e.to_string())?;
+            let handles = pool.fork_batch(&labels)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if json {
                 let rows: Vec<ForkSummary> = handles
@@ -222,9 +301,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             json,
             cmd,
         } => {
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
-            let fork_ids = parse_fork_selector(&forks).map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+            let fork_ids = parse_fork_selector(&forks)?;
             let (program, args) = cmd.split_first().ok_or("missing command after --")?;
             let cfg = ExecConfig {
                 parallel,
@@ -232,8 +310,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 clean_env,
                 ..ExecConfig::default()
             };
-            let results = run_parallel_exec(&pool, &fork_ids, program, args, &cfg)
-                .map_err(|e| e.to_string())?;
+            let results = run_parallel_exec(&pool, &fork_ids, program, args, &cfg)?;
             let any_failed = results.iter().any(|r| r.exit_code != 0);
             if json {
                 println!("{}", serde_json::to_string_pretty(&results).unwrap());
@@ -262,11 +339,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             include_ephemera,
             json,
         } => {
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
-            let diff = pool
-                .diff_with_options(&ForkId(fork_id), include_ephemera)
-                .map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+            let diff = pool.diff_with_options(&ForkId(fork_id), include_ephemera)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&diff).unwrap());
             } else {
@@ -292,16 +366,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             include_ephemera,
             json,
         } => {
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let targets: Vec<ForkId> = if all || fork_ids.is_empty() {
-                pool.list_forks().map_err(|e| e.to_string())?
+                pool.list_forks()?
             } else {
                 fork_ids.into_iter().map(ForkId).collect()
             };
-            let report = pool
-                .plan_merge(&targets, include_ephemera)
-                .map_err(|e| e.to_string())?;
+            let report = pool.plan_merge(&targets, include_ephemera)?;
             let has_conflicts = !report.conflicts.is_empty() || !report.tainted_forks.is_empty();
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -321,6 +392,92 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 ExitCode::SUCCESS
             })
         }
+        Commands::Checkpoint { action } => {
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+            match action {
+                CheckpointCommands::Create {
+                    fork_id,
+                    label,
+                    force,
+                    json,
+                } => {
+                    let meta =
+                        pool.checkpoint_create_with_options(&ForkId(fork_id), &label, force)?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&meta).unwrap());
+                    } else {
+                        println!(
+                            "created checkpoint {} (seq={}, files={}, modified={})",
+                            meta.label, meta.seq, meta.file_count, meta.modified_from_base
+                        );
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                CheckpointCommands::List { fork_id, json } => {
+                    let list = pool.checkpoint_list(&ForkId(fork_id))?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&list).unwrap());
+                    } else {
+                        for cp in &list {
+                            println!(
+                                "seq={} label={} files={} bytes={} modified={}",
+                                cp.seq,
+                                cp.label,
+                                cp.file_count,
+                                cp.total_bytes,
+                                cp.modified_from_base
+                            );
+                        }
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                CheckpointCommands::Rollback {
+                    fork_id,
+                    label,
+                    force,
+                    json,
+                } => {
+                    let receipt = pool.checkpoint_rollback_with_options(
+                        &ForkId(fork_id),
+                        &label,
+                        force,
+                        CheckpointFaultMode::None,
+                    )?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+                    } else {
+                        println!(
+                            "rolled back {} to {} (seq={}, pruned={})",
+                            receipt.fork_id,
+                            receipt.restored_label,
+                            receipt.restored_seq,
+                            receipt.pruned_checkpoints.len()
+                        );
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                CheckpointCommands::Drop {
+                    fork_id,
+                    label,
+                    force,
+                    json,
+                } => {
+                    pool.checkpoint_drop_with_options(&ForkId(fork_id), &label, force)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dropped": label
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("dropped checkpoint {label}");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+        }
         Commands::Merge {
             fork_ids,
             dry_run,
@@ -328,19 +485,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             include_ephemera,
             json,
         } => {
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let ids: Vec<ForkId> = fork_ids.into_iter().map(ForkId).collect();
             if dry_run {
                 if let Some(expected) = expect_plan.as_deref() {
-                    let report = pool
-                        .plan_merge(&ids, include_ephemera)
-                        .map_err(|e| e.to_string())?;
+                    let report = pool.plan_merge(&ids, include_ephemera)?;
                     if report.report_blake3 != expected {
                         return Err(format!(
                             "merge plan digest mismatch: expected `{expected}`, observed `{}`",
                             report.report_blake3
-                        ));
+                        )
+                        .into());
                     }
                 }
                 match pool.merge_dry_run(&ids, include_ephemera) {
@@ -364,7 +519,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         }
                         return Ok(ExitCode::from(2));
                     }
-                    Err(MergeError::Backend(e)) => return Err(e.to_string()),
+                    Err(MergeError::Backend(e)) => return Err(e.into()),
                 }
             }
             match pool.merge_atomic_with_plan_digest(
@@ -394,26 +549,26 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                     Ok(ExitCode::from(2))
                 }
-                Err(MergeError::Backend(e)) => Err(e.to_string()),
+                Err(MergeError::Backend(e)) => Err(e.into()),
             }
         }
         Commands::Discard {
             fork_ids,
             all,
+            force,
             json,
         } => {
-            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())
-                .map_err(|e| e.to_string())?;
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let targets: Vec<ForkId> = if all {
-                pool.list_forks().map_err(|e| e.to_string())?
+                pool.list_forks()?
             } else {
                 if fork_ids.is_empty() {
-                    return Err("specify fork IDs or --all".to_string());
+                    return Err("specify fork IDs or --all".into());
                 }
                 fork_ids.into_iter().map(ForkId).collect()
             };
             let discarded: Vec<String> = targets.iter().map(|f| f.0.clone()).collect();
-            pool.discard_batch(&targets).map_err(|e| e.to_string())?;
+            pool.discard_batch_with_options(&targets, force)?;
             if json {
                 println!(
                     "{}",
@@ -437,7 +592,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 forks,
                 root_dir: cli.root,
             };
-            let report = run_benchmark(&cfg).map_err(|e| e.to_string())?;
+            let report = run_benchmark(&cfg)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {

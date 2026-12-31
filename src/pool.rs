@@ -1,4 +1,5 @@
 use crate::backend::{self, hardlink};
+use crate::checkpoint::{self, CheckpointFaultMode, CheckpointMeta, CheckpointRollbackReceipt};
 use crate::confinement::{
     copy_regular_beneath_verified, fstat_fd, fstatat_beneath_fd, fstatat_nofollow_fd,
     mkdir_p_beneath_fd, open_dir_beneath_fd, open_dir_root_nofollow, open_fork_root_fd,
@@ -15,8 +16,8 @@ use crate::merkle::{
     WorkspaceDiff,
 };
 use crate::sys::{
-    create_dir_0700, now_ns, probe_fs_ctime_ns, sync_dir_fd, wait_past_fs_tick, PoolLock,
-    RACY_MTIME_MARGIN_NS,
+    create_dir_0700, now_ns, probe_fs_ctime_ns, sync_dir_fd, wait_past_fs_tick, ForkLease,
+    PoolLock, RACY_MTIME_MARGIN_NS,
 };
 use crate::tx::journal::{
     execute_atomic_plan, recover_pending_transactions, FaultMode, MergeError, MergeReceipt,
@@ -118,6 +119,27 @@ pub(crate) struct PreparedMerge {
     pub unique_forks: Vec<ForkId>,
 }
 
+/// On-disk `state.json` schema version written by v0.2 pools.
+pub(crate) const POOL_FORMAT_VERSION: u32 = 2;
+
+fn default_format_version_1() -> u32 {
+    1
+}
+
+/// Base regular-file inode that was replaced or deleted in `.cow-wt/base/` while active forks
+/// or checkpoints still referenced its `birth_merkle_root`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RetiredBaseInode {
+    pub birth_merkle_root: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub blake3: [u8; 32],
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ForkRecord {
     pub id: ForkId,
@@ -125,16 +147,44 @@ pub(crate) struct ForkRecord {
     pub created_start_ns: i128,
     pub created_end_ctime_ns: i128,
     #[serde(default)]
+    pub ctime_watermark_ns: i128,
+    #[serde(default)]
     pub birth_merkle_root: String,
+}
+
+impl ForkRecord {
+    pub(crate) fn effective_ctime_watermark_ns(&self) -> i128 {
+        if self.ctime_watermark_ns != 0 {
+            self.ctime_watermark_ns
+        } else {
+            self.created_end_ctime_ns
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PoolState {
+    #[serde(default = "default_format_version_1")]
+    pub format_version: u32,
     pub strategy: CowStrategy,
     pub ephemera_globs: Vec<String>,
     #[serde(default)]
     pub last_link_ctime_ns: i128,
+    #[serde(default)]
+    pub base_ctime_watermark_ns: i128,
+    #[serde(default)]
+    pub retired_base_inodes: Vec<RetiredBaseInode>,
     pub forks: BTreeMap<String, ForkRecord>,
+}
+
+impl PoolState {
+    pub(crate) fn effective_base_ctime_watermark_ns(&self) -> i128 {
+        if self.base_ctime_watermark_ns != 0 {
+            self.base_ctime_watermark_ns
+        } else {
+            self.last_link_ctime_ns
+        }
+    }
 }
 
 /// Handle to an active speculative workspace fork.
@@ -159,6 +209,9 @@ impl ForkHandle {
     }
     pub fn strategy(&self) -> CowStrategy {
         self.strategy
+    }
+    pub(crate) fn meta_dir(&self) -> &Path {
+        &self.meta_dir
     }
 
     /// Writes `data` to a relative path inside this fork via held-fd `openat` + atomic `renameat`
@@ -198,17 +251,35 @@ impl WorkspacePool {
         create_dir_0700(&meta_dir.join("tmp"))?;
         create_dir_0700(&meta_dir.join("bases"))?;
         create_dir_0700(&meta_dir.join("tx"))?;
+        create_dir_0700(&meta_dir.join("checkpoints"))?;
+        create_dir_0700(&meta_dir.join("leases"))?;
         let _lock = PoolLock::acquire_exclusive(&meta_dir.join("pool.lock"))?;
 
         let state_path = meta_dir.join("state.json");
         let manifest_path = meta_dir.join("base_manifest.json");
 
         let (strategy, ephemera_globs) = if state_path.exists() && manifest_path.exists() {
-            let state: PoolState = read_json(&state_path)?;
+            let mut state: PoolState = read_json(&state_path)?;
+            let old_base: Manifest = read_json(&manifest_path)?;
             let selected = cfg.force_strategy.unwrap_or(state.strategy);
             let recovered_committed = recover_pending_transactions(&root, &meta_dir)?;
-            if recovered_committed {
-                rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
+            let mut state_dirty = false;
+            let cur_base = if recovered_committed {
+                let rebuilt = rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
+                if selected == CowStrategy::HardlinkCow {
+                    record_retired_base_inodes(&mut state, &old_base, &rebuilt);
+                    state_dirty = true;
+                }
+                rebuilt
+            } else {
+                old_base
+            };
+            if state.format_version < POOL_FORMAT_VERSION {
+                upgrade_v01_state(&meta_dir, &mut state, &cur_base)?;
+                state_dirty = true;
+            }
+            if state_dirty {
+                write_json_atomic(&state_path, &state)?;
             }
             (selected, state.ephemera_globs)
         } else {
@@ -243,9 +314,12 @@ impl WorkspacePool {
             let init_ctime_ns = probe_fs_ctime_ns(&meta_dir.join(".ctime-probe"))?;
             wait_past_fs_tick(&meta_dir.join(".ctime-probe"), init_ctime_ns)?;
             let state = PoolState {
+                format_version: POOL_FORMAT_VERSION,
                 strategy: selected,
                 ephemera_globs: cfg.ephemera_globs.clone(),
                 last_link_ctime_ns: init_ctime_ns,
+                base_ctime_watermark_ns: init_ctime_ns,
+                retired_base_inodes: Vec::new(),
                 forks: BTreeMap::new(),
             };
             write_json_atomic(&state_path, &state)?;
@@ -315,11 +389,7 @@ impl WorkspacePool {
 
         if self.strategy == CowStrategy::HardlinkCow {
             let cur_base = self.base_manifest()?;
-            self.verify_base_dir_against_watermark_locked(
-                &lock,
-                &cur_base,
-                state.last_link_ctime_ns,
-            )?;
+            self.verify_hardlink_inodes_locked(&lock, &mut state, &cur_base)?;
         }
 
         let birth_manifest = if self.strategy == CowStrategy::HardlinkCow {
@@ -386,7 +456,6 @@ impl WorkspacePool {
 
         let end_ctime_ns = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
         wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), end_ctime_ns)?;
-        state.last_link_ctime_ns = state.last_link_ctime_ns.max(end_ctime_ns);
         for h in &handles {
             state.forks.insert(
                 h.id.0.clone(),
@@ -395,17 +464,19 @@ impl WorkspacePool {
                     strategy: self.strategy,
                     created_start_ns: start_ns,
                     created_end_ctime_ns: end_ctime_ns,
+                    ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
                 },
             );
         }
+        self.advance_all_watermarks_locked(&lock, &mut state, end_ctime_ns)?;
         write_json_atomic(&state_path, &state)?;
         Ok(handles)
     }
 
     /// Registers forks whose directories were cloned in parallel by the benchmark harness.
     pub(crate) fn register_precloned_forks(&self, labels: &[String]) -> Result<(), CowError> {
-        let _lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
         let base = self.base_manifest()?;
@@ -414,7 +485,6 @@ impl WorkspacePool {
         let now = now_ns();
         let end_ctime_ns = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
         wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), end_ctime_ns)?;
-        state.last_link_ctime_ns = state.last_link_ctime_ns.max(end_ctime_ns);
         for label in labels {
             state.forks.insert(
                 label.clone(),
@@ -423,10 +493,12 @@ impl WorkspacePool {
                     strategy: self.strategy,
                     created_start_ns: now,
                     created_end_ctime_ns: end_ctime_ns,
+                    ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
                 },
             );
         }
+        self.advance_all_watermarks_locked(&lock, &mut state, end_ctime_ns)?;
         write_json_atomic(&state_path, &state)
     }
 
@@ -467,6 +539,27 @@ impl WorkspacePool {
         read_json(&self.meta_dir.join("state.json"))
     }
 
+    pub(crate) fn write_state_locked(
+        &self,
+        _lock: &PoolLock,
+        state: &PoolState,
+    ) -> Result<(), CowError> {
+        write_json_atomic(&self.meta_dir.join("state.json"), state)
+    }
+
+    pub(crate) fn retired_inodes_for_birth(
+        &self,
+        state: &PoolState,
+        birth_hex: &str,
+    ) -> BTreeSet<(u64, u64)> {
+        state
+            .retired_base_inodes
+            .iter()
+            .filter(|r| r.birth_merkle_root == birth_hex)
+            .map(|r| (r.dev, r.ino))
+            .collect()
+    }
+
     pub(crate) fn diff_locked(
         &self,
         lock: &PoolLock,
@@ -490,13 +583,11 @@ impl WorkspacePool {
             .get(fork.as_str())
             .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
         let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let retired_set = self.retired_inodes_for_birth(&state, &rec.birth_merkle_root);
         let fork_dir = self.meta_dir.join("forks").join(fork.as_str());
         let fork_fd = open_fork_root_fd(&self.meta_dir, fork.as_str())?;
-        let ctime_ceiling = if rec.strategy == CowStrategy::HardlinkCow {
-            rec.created_end_ctime_ns.max(state.last_link_ctime_ns)
-        } else {
-            rec.created_end_ctime_ns
-        };
+        // Per-fork watermark ceiling (never the legacy pool-global watermark).
+        let ctime_ceiling = rec.effective_ctime_watermark_ns();
         let scan_cfg = ScanConfig {
             previous: Some(&birth_base),
             strategy: rec.strategy,
@@ -506,11 +597,13 @@ impl WorkspacePool {
             max_depth: self.cfg.max_depth,
             special_file_policy: self.cfg.special_file_policy,
             enforce_same_mount: !self.cfg.allow_submounts_in_forks,
-            extra_known_base_inodes: None,
+            extra_known_base_inodes: Some(&retired_set),
         };
         let scan = Manifest::scan_fd(fork_fd.as_fd(), &fork_dir, &scan_cfg)?;
         let violations = if rec.strategy == CowStrategy::HardlinkCow {
-            self.verify_hardlink_integrity(
+            self.verify_hardlink_integrity_with_state(
+                &state,
+                &rec.birth_merkle_root,
                 &birth_base,
                 &scan.manifest,
                 &scan.writable_regulars,
@@ -588,12 +681,15 @@ impl WorkspacePool {
         self.base_manifest()
     }
 
-    pub(crate) fn verify_base_dir_against_watermark_locked(
+    /// Read-only verification of all live `.cow-wt/base/` inodes AND every retired base inode
+    /// still held by active forks or checkpoints against their per-record ctime watermarks.
+    pub(crate) fn verify_hardlink_inodes_readonly_locked(
         &self,
         _lock: &PoolLock,
+        state: &PoolState,
         base: &Manifest,
-        watermark_ctime_ns: i128,
     ) -> Result<(), CowError> {
+        let base_watermark = state.effective_base_ctime_watermark_ns();
         let base_dir = self.meta_dir.join("base");
         let base_fd = open_dir_root_nofollow(&base_dir)?;
         for (rel, base_meta) in &base.entries {
@@ -606,7 +702,7 @@ impl WorkspacePool {
                 if writable
                     || stat.size != base_meta.size
                     || stat.mtime_ns != base_meta.mtime_ns
-                    || stat.ctime_ns > watermark_ctime_ns
+                    || stat.ctime_ns > base_watermark
                 {
                     let actual_hash = hash_open_regular_file(&mut file, rel)?;
                     if actual_hash != base_meta.blake3 || writable {
@@ -618,11 +714,103 @@ impl WorkspacePool {
                 }
             }
         }
+
+        // Verify every retired base inode across active forks AND their checkpoints referencing that birth base.
+        for ret in &state.retired_base_inodes {
+            self.verify_retired_inode_across_holders(state, ret)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn verify_hardlink_integrity(
+    /// Verifies live + retired hardlink base inodes under `LOCK_EX` and prunes retired entries
+    /// whose `birth_merkle_root` is no longer referenced by any active fork.
+    pub(crate) fn verify_hardlink_inodes_locked(
         &self,
+        lock: &PoolLock,
+        state: &mut PoolState,
+        base: &Manifest,
+    ) -> Result<(), CowError> {
+        self.verify_hardlink_inodes_readonly_locked(lock, state, base)?;
+        prune_unreferenced_retired_inodes(state);
+        Ok(())
+    }
+
+    fn verify_retired_inode_across_holders(
+        &self,
+        state: &PoolState,
+        ret: &RetiredBaseInode,
+    ) -> Result<(), CowError> {
+        for rec in state.forks.values() {
+            if rec.birth_merkle_root != ret.birth_merkle_root {
+                continue;
+            }
+            // Check live fork tree.
+            if let Ok(fork_fd) = open_fork_root_fd(&self.meta_dir, rec.id.as_str()) {
+                check_retired_inode_in_tree(
+                    fork_fd.as_fd(),
+                    ret,
+                    rec.effective_ctime_watermark_ns(),
+                )?;
+            }
+            // Check every checkpoint snapshot of this fork.
+            if let Some(stack) = checkpoint::load_stack_if_exists(&self.meta_dir, rec.id.as_str())?
+            {
+                let snaps_root =
+                    checkpoint::fork_checkpoint_dir(&self.meta_dir, rec.id.as_str()).join("snaps");
+                for cp in &stack.checkpoints {
+                    let sdir = snaps_root.join(checkpoint::snap_dir_name(cp.seq, &cp.label));
+                    if let Ok(snap_fd) = open_dir_root_nofollow(&sdir) {
+                        check_retired_inode_in_tree(snap_fd.as_fd(), ret, cp.ctime_watermark_ns)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Advances base, per-fork, and per-checkpoint ctime watermarks ONLY AFTER all live and
+    /// retired inodes have been verified clean and the filesystem clock has ticked past `new_ctime`.
+    ///
+    /// Note on residual race: because link-mutating operations bump shared-inode ctimes before
+    /// probing `new_ctime`, a concurrent same-UID tamper occurring strictly between an inode's
+    /// verification and the post-operation `probe_fs_ctime_ns` call could fall at or below
+    /// `new_ctime`. Same-UID adversaries are outside the non-sandbox threat model.
+    pub(crate) fn advance_all_watermarks_locked(
+        &self,
+        _lock: &PoolLock,
+        state: &mut PoolState,
+        new_ctime_ns: i128,
+    ) -> Result<(), CowError> {
+        state.base_ctime_watermark_ns = state.effective_base_ctime_watermark_ns().max(new_ctime_ns);
+        state.last_link_ctime_ns = state.last_link_ctime_ns.max(new_ctime_ns);
+        for rec in state.forks.values_mut() {
+            rec.ctime_watermark_ns = rec.effective_ctime_watermark_ns().max(new_ctime_ns);
+        }
+        prune_unreferenced_retired_inodes(state);
+
+        // Advance per-checkpoint watermarks in each active fork's `stack.json`.
+        for fork_id in state.forks.keys() {
+            if let Some(mut stack) = checkpoint::load_stack_if_exists(&self.meta_dir, fork_id)? {
+                let mut changed = false;
+                for cp in &mut stack.checkpoints {
+                    if new_ctime_ns > cp.ctime_watermark_ns {
+                        cp.ctime_watermark_ns = new_ctime_ns;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    checkpoint::save_stack(&self.meta_dir, fork_id, &stack)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_hardlink_integrity_with_state(
+        &self,
+        state: &PoolState,
+        birth_hex: &str,
         base: &Manifest,
         fork: &Manifest,
         writable_regulars: &BTreeSet<PathBuf>,
@@ -655,22 +843,40 @@ impl WorkspacePool {
             if flagged.contains(rel) {
                 continue;
             }
+            let mut checked_live_base = false;
             if let Ok(mut file) = open_regular_beneath_fd(base_fd.as_fd(), rel) {
                 let stat = fstat_fd(file.as_fd(), rel)?;
-                let writable = stat.is_writable();
-                let suspicious = writable
-                    || stat.size != base_meta.size
-                    || stat.mtime_ns != base_meta.mtime_ns
-                    || stat.mtime_ns >= racy_floor
-                    || stat.ctime_ns > ctime_ceiling_ns;
-                if suspicious {
-                    let actual_hash = hash_open_regular_file(&mut file, rel)?;
-                    if actual_hash != base_meta.blake3 || writable {
-                        flagged.insert(rel.clone());
-                        violations.push(MergeConflict::HardlinkInPlaceViolation {
-                            path: rel.clone(),
-                            base_ino: base_meta.ino,
-                        });
+                if stat.ino == base_meta.ino {
+                    checked_live_base = true;
+                    let writable = stat.is_writable();
+                    let suspicious = writable
+                        || stat.size != base_meta.size
+                        || stat.mtime_ns != base_meta.mtime_ns
+                        || stat.mtime_ns >= racy_floor
+                        || stat.ctime_ns > ctime_ceiling_ns;
+                    if suspicious {
+                        let actual_hash = hash_open_regular_file(&mut file, rel)?;
+                        if actual_hash != base_meta.blake3 || writable {
+                            flagged.insert(rel.clone());
+                            violations.push(MergeConflict::HardlinkInPlaceViolation {
+                                path: rel.clone(),
+                                base_ino: base_meta.ino,
+                            });
+                        }
+                    }
+                }
+            }
+            if !checked_live_base {
+                // Inode was retired from `.cow-wt/base/` by a later merge; verify any surviving
+                // holder in sibling forks or checkpoints so unlinking in the tampering fork cannot hide it.
+                if let Some(ret) = state.retired_base_inodes.iter().find(|r| {
+                    r.birth_merkle_root == birth_hex && r.path == *rel && r.ino == base_meta.ino
+                }) {
+                    if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
+                        self.verify_retired_inode_across_holders(state, ret)
+                    {
+                        flagged.insert(path.clone());
+                        violations.push(MergeConflict::HardlinkInPlaceViolation { path, base_ino });
                     }
                 }
             }
@@ -678,13 +884,99 @@ impl WorkspacePool {
         Ok(violations)
     }
 
-    /// Discards an active fork, cleaning read-only hardlink trees and per-fork temp directories.
+    /// Creates a stackable, content-deduplicated checkpoint for `fork`.
+    pub fn checkpoint_create(
+        &self,
+        fork: &ForkId,
+        label: &str,
+    ) -> Result<CheckpointMeta, CowError> {
+        self.checkpoint_create_with_options(fork, label, false)
+    }
+
+    /// Creates a stackable checkpoint for `fork`, optionally overriding busy-lease exclusion.
+    pub fn checkpoint_create_with_options(
+        &self,
+        fork: &ForkId,
+        label: &str,
+        force: bool,
+    ) -> Result<CheckpointMeta, CowError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        checkpoint::checkpoint_create_locked(self, &lock, fork, label, force)
+    }
+
+    /// Lists all stackable checkpoints recorded for `fork` in creation order.
+    pub fn checkpoint_list(&self, fork: &ForkId) -> Result<Vec<CheckpointMeta>, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        checkpoint::checkpoint_list_locked(self, &lock, fork)
+    }
+
+    /// Atomically rolls back `fork` to checkpoint `label`, pruning any newer checkpoints.
+    pub fn checkpoint_rollback(
+        &self,
+        fork: &ForkId,
+        label: &str,
+    ) -> Result<CheckpointRollbackReceipt, CowError> {
+        self.checkpoint_rollback_with_options(fork, label, false, CheckpointFaultMode::None)
+    }
+
+    /// Atomically rolls back `fork` to `label` with an injectable crash fault hook for recovery tests.
+    pub fn checkpoint_rollback_with_fault(
+        &self,
+        fork: &ForkId,
+        label: &str,
+        fault: CheckpointFaultMode,
+    ) -> Result<CheckpointRollbackReceipt, CowError> {
+        self.checkpoint_rollback_with_options(fork, label, false, fault)
+    }
+
+    /// Atomically rolls back `fork` to `label` with configurable `--force` lease override and fault hook.
+    pub fn checkpoint_rollback_with_options(
+        &self,
+        fork: &ForkId,
+        label: &str,
+        force: bool,
+        fault: CheckpointFaultMode,
+    ) -> Result<CheckpointRollbackReceipt, CowError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        checkpoint::checkpoint_rollback_locked(self, &lock, fork, label, force, fault)
+    }
+
+    /// Drops a single checkpoint `label` from `fork` and garbage-collects unreferenced objects.
+    pub fn checkpoint_drop(&self, fork: &ForkId, label: &str) -> Result<(), CowError> {
+        self.checkpoint_drop_with_options(fork, label, false)
+    }
+
+    /// Drops a single checkpoint `label` from `fork`, optionally overriding busy-lease exclusion.
+    pub fn checkpoint_drop_with_options(
+        &self,
+        fork: &ForkId,
+        label: &str,
+        force: bool,
+    ) -> Result<(), CowError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        checkpoint::checkpoint_drop_locked(self, &lock, fork, label, force)
+    }
+
+    /// Discards an active fork, cleaning read-only hardlink trees, checkpoints, leases, and tmp dirs.
     pub fn discard(&self, fork: ForkId) -> Result<(), CowError> {
         self.discard_batch(&[fork])
     }
 
     /// Discards multiple active forks in parallel under a single exclusive pool lock update.
     pub fn discard_batch(&self, forks: &[ForkId]) -> Result<(), CowError> {
+        self.discard_batch_with_options(forks, false)
+    }
+
+    /// Discards multiple active forks, optionally overriding active `exec` leases (`force = true`).
+    ///
+    /// When `force == false`, fails closed if any live or retired hardlink base inode is tampered.
+    /// When `force == true`, allows removing tampered forks to un-wedge a pool without advancing
+    /// any trust watermark over unverified inodes.
+    pub fn discard_batch_with_options(
+        &self,
+        forks: &[ForkId],
+        force: bool,
+    ) -> Result<(), CowError> {
         if forks.is_empty() {
             return Ok(());
         }
@@ -699,28 +991,53 @@ impl WorkspacePool {
                 return Err(CowError::ForkNotFound(fork.0.clone()));
             }
         }
-        if self.strategy == CowStrategy::HardlinkCow {
-            let cur_base = self.base_manifest()?;
-            self.verify_base_dir_against_watermark_locked(
-                &lock,
-                &cur_base,
-                state.last_link_ctime_ns,
-            )?;
+
+        // Acquire exclusive idle leases across all requested forks BEFORE mutating anything.
+        let mut held_leases: Vec<ForkLease> = Vec::new();
+        if !force {
+            for fork in forks {
+                held_leases.push(ForkLease::try_acquire_exclusive_idle(
+                    &self.meta_dir,
+                    fork.as_str(),
+                )?);
+            }
         }
+
+        let verified_clean = if self.strategy == CowStrategy::HardlinkCow {
+            let cur_base = self.base_manifest()?;
+            match self.verify_hardlink_inodes_locked(&lock, &mut state, &cur_base) {
+                Ok(()) => true,
+                Err(err) if !force => return Err(err),
+                Err(_) => false,
+            }
+        } else {
+            true
+        };
+
         let meta_dir = self.meta_dir.clone();
         forks
             .par_iter()
             .try_for_each(|fork| -> Result<(), CowError> {
                 backend::remove_tree_safe(&meta_dir.join("forks").join(fork.as_str()))?;
                 backend::remove_tree_safe(&meta_dir.join("tmp").join(fork.as_str()))?;
+                backend::remove_tree_safe(&meta_dir.join("checkpoints").join(fork.as_str()))?;
                 Ok(())
             })?;
+        drop(held_leases);
         for fork in forks {
+            let _ = fs::remove_file(
+                self.meta_dir
+                    .join("leases")
+                    .join(format!("{}.lock", fork.as_str())),
+            );
             state.forks.remove(fork.as_str());
         }
-        let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
-        wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
-        state.last_link_ctime_ns = state.last_link_ctime_ns.max(post_ctime);
+        prune_unreferenced_retired_inodes(&mut state);
+        if verified_clean {
+            let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
+            wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
+            self.advance_all_watermarks_locked(&lock, &mut state, post_ctime)?;
+        }
         write_json_atomic(&state_path, &state)?;
         Ok(())
     }
@@ -754,12 +1071,8 @@ impl WorkspacePool {
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
         let current_base = self.base_manifest()?;
         if self.strategy == CowStrategy::HardlinkCow {
-            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
-                .verify_base_dir_against_watermark_locked(
-                    &lock,
-                    &current_base,
-                    state.last_link_ctime_ns,
-                )
+            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
+                self.verify_hardlink_inodes_readonly_locked(&lock, &state, &current_base)
             {
                 return Err(MergeError::Conflicts(vec![
                     MergeConflict::HardlinkInPlaceViolation { path, base_ino },
@@ -865,8 +1178,8 @@ impl WorkspacePool {
         let mut state: PoolState = read_json(&state_path)?;
         let mut base = self.base_manifest()?;
         if self.strategy == CowStrategy::HardlinkCow {
-            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
-                .verify_base_dir_against_watermark_locked(&lock, &base, state.last_link_ctime_ns)
+            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
+                self.verify_hardlink_inodes_locked(&lock, &mut state, &base)
             {
                 return Err(MergeError::Conflicts(vec![
                     MergeConflict::HardlinkInPlaceViolation { path, base_ino },
@@ -893,6 +1206,7 @@ impl WorkspacePool {
             }
         }
 
+        let old_base_snapshot = base.clone();
         let tx_id = format!("tx-{}-{}", std::process::id(), now_ns());
         let outcome = execute_atomic_plan(&self.root, &self.meta_dir, &tx_id, &plan, fault)?;
 
@@ -900,9 +1214,12 @@ impl WorkspacePool {
         // leave the Committed journal in `.cow-wt/tx/` so the next `open_or_init` rebuilds base.
         sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, &plan, &mut base)?;
         store_base_snapshot(&self.meta_dir, &base)?;
+        if self.strategy == CowStrategy::HardlinkCow {
+            record_retired_base_inodes(&mut state, &old_base_snapshot, &base);
+        }
         let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
         wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
-        state.last_link_ctime_ns = state.last_link_ctime_ns.max(post_ctime);
+        self.advance_all_watermarks_locked(&lock, &mut state, post_ctime)?;
         write_json_atomic(&state_path, &state)?;
         // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
         backend::remove_tree_safe(&outcome.tx_dir)?;
@@ -1191,6 +1508,114 @@ pub(crate) fn hex_root(root: &[u8; 32]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+fn check_retired_inode_in_tree(
+    tree_fd: std::os::fd::BorrowedFd<'_>,
+    ret: &RetiredBaseInode,
+    watermark_ns: i128,
+) -> Result<(), CowError> {
+    let Ok(mut file) = open_regular_beneath_fd(tree_fd, &ret.path) else {
+        return Ok(());
+    };
+    let stat = fstat_fd(file.as_fd(), &ret.path)?;
+    if stat.ino != ret.ino || (ret.dev != 0 && stat.dev != ret.dev) {
+        return Ok(());
+    }
+    let writable = stat.is_writable();
+    if writable
+        || stat.size != ret.size
+        || stat.mtime_ns != ret.mtime_ns
+        || stat.ctime_ns > watermark_ns
+    {
+        let actual_hash = hash_open_regular_file(&mut file, &ret.path)?;
+        if actual_hash != ret.blake3 || writable {
+            return Err(CowError::HardlinkInPlaceViolation {
+                path: ret.path.clone(),
+                base_ino: ret.ino,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn record_retired_base_inodes(state: &mut PoolState, old_base: &Manifest, new_base: &Manifest) {
+    let old_birth_hex = hex_root(&old_base.merkle_root);
+    let has_holder = state
+        .forks
+        .values()
+        .any(|f| f.birth_merkle_root == old_birth_hex);
+    if !has_holder {
+        return;
+    }
+    for (rel, old_meta) in &old_base.entries {
+        if !matches!(old_meta.kind, EntryKind::Regular { .. }) {
+            continue;
+        }
+        let still_live_same_inode = new_base.entries.get(rel).is_some_and(|nm| {
+            matches!(nm.kind, EntryKind::Regular { .. })
+                && nm.ino == old_meta.ino
+                && (old_meta.dev == 0 || nm.dev == old_meta.dev)
+        });
+        if !still_live_same_inode {
+            let already = state.retired_base_inodes.iter().any(|r| {
+                r.birth_merkle_root == old_birth_hex && r.path == *rel && r.ino == old_meta.ino
+            });
+            if !already {
+                state.retired_base_inodes.push(RetiredBaseInode {
+                    birth_merkle_root: old_birth_hex.clone(),
+                    path: rel.clone(),
+                    dev: old_meta.dev,
+                    ino: old_meta.ino,
+                    size: old_meta.size,
+                    mtime_ns: old_meta.mtime_ns,
+                    blake3: old_meta.blake3,
+                });
+            }
+        }
+    }
+}
+
+fn prune_unreferenced_retired_inodes(state: &mut PoolState) {
+    let active_births: BTreeSet<&str> = state
+        .forks
+        .values()
+        .map(|f| f.birth_merkle_root.as_str())
+        .collect();
+    state
+        .retired_base_inodes
+        .retain(|r| active_births.contains(r.birth_merkle_root.as_str()));
+}
+
+fn upgrade_v01_state(
+    meta_dir: &Path,
+    state: &mut PoolState,
+    cur_base: &Manifest,
+) -> Result<(), CowError> {
+    state.format_version = POOL_FORMAT_VERSION;
+    if state.base_ctime_watermark_ns == 0 {
+        state.base_ctime_watermark_ns = state.last_link_ctime_ns;
+    }
+    let mut births: BTreeSet<String> = BTreeSet::new();
+    for rec in state.forks.values_mut() {
+        if rec.ctime_watermark_ns == 0 {
+            rec.ctime_watermark_ns = rec.created_end_ctime_ns.max(state.last_link_ctime_ns);
+        }
+        if !rec.birth_merkle_root.is_empty() {
+            births.insert(rec.birth_merkle_root.clone());
+        }
+    }
+    if state.strategy == CowStrategy::HardlinkCow {
+        for birth_hex in births {
+            let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
+            if p.is_file() {
+                let birth_manifest: Manifest = read_json(&p)?;
+                record_retired_base_inodes(state, &birth_manifest, cur_base);
+            }
+        }
+    }
+    prune_unreferenced_retired_inodes(state);
+    Ok(())
 }
 
 fn store_base_snapshot(meta_dir: &Path, manifest: &Manifest) -> Result<(), CowError> {
