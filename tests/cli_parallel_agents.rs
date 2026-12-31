@@ -217,6 +217,22 @@ fn cli_bench_json_emits_valid_telemetry() {
     assert_eq!(json["files"], 120);
     assert_eq!(json["forks"], 4);
     assert!(json["space_savings_pct"].as_f64().unwrap() > 50.0);
+    for field in [
+        "checkpoint_create_ms",
+        "checkpoint_rollback_ms",
+        "plan_ms",
+        "quota_check_ms",
+        "export_bundle_ms",
+        "verify_bundle_ms",
+    ] {
+        let v = json[field]
+            .as_f64()
+            .unwrap_or_else(|| panic!("missing numeric bench field {field}"));
+        assert!(
+            v.is_finite() && v >= 0.0,
+            "bench field {field} must be finite non-negative, got {v}"
+        );
+    }
 }
 
 #[test]

@@ -52,15 +52,30 @@ fi
 export CARGO_TARGET_DIR
 export PATH="$HOME/.cargo/bin:$PWD/.toolchain/bin:$PATH"
 
+OFFLINE_FLAGS=()
+if [ "${CARGO_NET_OFFLINE:-false}" = "true" ] || [ "${CARGO_NET_OFFLINE:-false}" = "1" ]; then
+  OFFLINE_FLAGS+=(--offline)
+fi
+
 run_toolchain() {
   local tc="$1"
   echo "=== verifying with Rust toolchain: ${tc} ==="
   cargo "+${tc}" fmt --all -- --check
-  cargo "+${tc}" clippy --workspace --all-targets --locked -- -D warnings
-  cargo "+${tc}" test --workspace --all-targets --locked
+  cargo "+${tc}" clippy --workspace --all-targets --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"} -- -D warnings
+  cargo "+${tc}" test --workspace --all-targets --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"}
 }
 
-if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.85\.0'; then
+has_msrv=0
+if command -v rustup >/dev/null 2>&1; then
+  toolchains="$(rustup toolchain list 2>/dev/null || true)"
+  case $'\n'"${toolchains}"$'\n' in
+    *$'\n'1.85.0*)
+      has_msrv=1
+      ;;
+  esac
+fi
+
+if [ "${has_msrv}" -eq 1 ]; then
   run_toolchain "1.85.0"
 elif [ "${REQUIRE_MSRV:-0}" = "1" ]; then
   echo "ERROR: REQUIRE_MSRV=1 is set, but Rust 1.85.0 toolchain is not installed." >&2
@@ -69,9 +84,51 @@ fi
 
 echo "=== verifying with default stable toolchain ==="
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --all-targets --locked
-cargo test --workspace --all-targets --locked --release
+cargo clippy --workspace --all-targets --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"} -- -D warnings
+cargo test --workspace --all-targets --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"}
+cargo test --workspace --all-targets --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"} --release
+cargo test --doc --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"}
+
+if [ "${VERIFY_BENCH:-0}" = "1" ]; then
+  echo "=== running smoke benchmark (VERIFY_BENCH=1) ==="
+  BENCH_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cow-wt-verify-bench.XXXXXX")"
+  cleanup_bench() {
+    rm -rf "${BENCH_TMP}"
+  }
+  trap cleanup_bench EXIT
+  BENCH_JSON="${BENCH_TMP}/bench.json"
+  cargo run --release --locked ${OFFLINE_FLAGS[@]+"${OFFLINE_FLAGS[@]}"} -- \
+    --root "${BENCH_TMP}" bench --files 120 --cache-mb 4 --forks 4 --json > "${BENCH_JSON}"
+  python3 -I -B - "${BENCH_JSON}" <<'PY'
+import json, math, pathlib, sys
+
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+if data.get("files") != 120 or data.get("forks") != 4:
+    raise SystemExit(f"FAIL: unexpected bench counts: files={data.get('files')} forks={data.get('forks')}")
+savings = data.get("space_savings_pct")
+if not isinstance(savings, (int, float)) or not math.isfinite(savings) or savings <= 50.0:
+    raise SystemExit(f"FAIL: unexpected space_savings_pct={savings!r}")
+for key in (
+    "init_ms",
+    "fork_total_ms",
+    "diff_untouched_ms",
+    "diff_1_edit_ms",
+    "checkpoint_create_ms",
+    "checkpoint_rollback_ms",
+    "plan_ms",
+    "quota_check_ms",
+    "export_bundle_ms",
+    "verify_bundle_ms",
+    "merge_ms",
+    "discard_ms",
+):
+    val = data.get(key)
+    if not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0.0:
+        raise SystemExit(f"FAIL: invalid bench metric {key}={val!r}")
+PY
+  rm -rf "${BENCH_TMP}"
+  trap - EXIT
+fi
 
 if command -v gitleaks >/dev/null 2>&1; then
   echo "=== running gitleaks ==="

@@ -1,4 +1,5 @@
 use crate::error::CowError;
+use crate::export::{verify_patch_bundle, BundleLimits};
 use crate::sys::{detect_fs_type, statvfs_free_bytes};
 use crate::{CowStrategy, ForkId, PoolConfig, WorkspacePool};
 use rayon::prelude::*;
@@ -43,6 +44,18 @@ pub struct BenchReport {
     pub diff_untouched_ms: f64,
     pub diff_1_edit_ms: f64,
     pub diff_cache_hit_rate: f64,
+    #[serde(default)]
+    pub checkpoint_create_ms: f64,
+    #[serde(default)]
+    pub checkpoint_rollback_ms: f64,
+    #[serde(default)]
+    pub plan_ms: f64,
+    #[serde(default)]
+    pub quota_check_ms: f64,
+    #[serde(default)]
+    pub export_bundle_ms: f64,
+    #[serde(default)]
+    pub verify_bundle_ms: f64,
     pub merge_ms: f64,
     pub discard_ms: f64,
 }
@@ -136,8 +149,49 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport, CowError> {
     let _diff1 = pool.diff(ForkId("bench-0".into()))?;
     let diff_1_edit_ms = t_diff1.elapsed().as_secs_f64() * 1000.0;
 
+    let fid0 = ForkId("bench-0".into());
+    let t_cp_create = Instant::now();
+    pool.checkpoint_create(&fid0, "bench-cp")?;
+    let checkpoint_create_ms = t_cp_create.elapsed().as_secs_f64() * 1000.0;
+
+    h0.write_cow(
+        "src/pkg_0/mod_0.rs",
+        b"pub fn bench_edited() -> u32 { 99 }\n",
+    )?;
+    let t_cp_rb = Instant::now();
+    pool.checkpoint_rollback(&fid0, "bench-cp")?;
+    let checkpoint_rollback_ms = t_cp_rb.elapsed().as_secs_f64() * 1000.0;
+
+    let t_quota = Instant::now();
+    let _usage = pool.check_quota(&fid0)?;
+    let quota_check_ms = t_quota.elapsed().as_secs_f64() * 1000.0;
+
+    let plan_targets: Vec<ForkId> = if cfg.forks >= 2 {
+        vec![fid0.clone(), ForkId("bench-1".into())]
+    } else {
+        vec![fid0.clone()]
+    };
+    let t_plan = Instant::now();
+    let _plan_rep = pool.plan_merge(&plan_targets, false)?;
+    let plan_ms = t_plan.elapsed().as_secs_f64() * 1000.0;
+
+    let bundle_dir = parent.join(format!(
+        ".cow-wt-bench-bundle-{}-{}",
+        std::process::id(),
+        crate::sys::now_ns()
+    ));
+    let _bundle_guard = CleanupGuard(bundle_dir.clone());
+    let t_export = Instant::now();
+    let _bundle_receipt = pool.export_patch_bundle(&fid0, &bundle_dir, false)?;
+    let export_bundle_ms = t_export.elapsed().as_secs_f64() * 1000.0;
+
+    let t_verify = Instant::now();
+    let _verified =
+        verify_patch_bundle(&bundle_dir, &BundleLimits::from_pool_config(pool.config()))?;
+    let verify_bundle_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
+
     let t_merge = Instant::now();
-    pool.merge_atomic(&[ForkId("bench-0".into())])
+    pool.merge_atomic(std::slice::from_ref(&fid0))
         .map_err(|e| CowError::CorruptedMetadata(e.to_string()))?;
     let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
 
@@ -175,6 +229,12 @@ pub fn run_benchmark(cfg: &BenchConfig) -> Result<BenchReport, CowError> {
         diff_untouched_ms,
         diff_1_edit_ms,
         diff_cache_hit_rate,
+        checkpoint_create_ms,
+        checkpoint_rollback_ms,
+        plan_ms,
+        quota_check_ms,
+        export_bundle_ms,
+        verify_bundle_ms,
         merge_ms,
         discard_ms,
     })

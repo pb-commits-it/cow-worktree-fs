@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 740" width="1200" height="740" role="img" aria-labelledby="title desc">
-  <title id="title">cow-worktree-fs architecture and measured CoW benchmark telemetry (dark)</title>
-  <desc id="desc">System pipeline from workspace root through openat2 confinement, CoW strategy dispatch, parallel isolated forks, stat-cached BLAKE3 Merkle diff, N-way 3-way conflict solver, and atomic renameat rollback journal, alongside measured ext4 and tmpfs benchmark charts in cyanotype night palette.</desc>
+  <title id="title">cow-worktree-fs v0.2.0 architecture and measured CoW benchmark telemetry (dark)</title>
+  <desc id="desc">System pipeline from workspace root through held-fd openat2 confinement, CoW strategy dispatch, parallel isolated forks with checkpoints and quotas, stat-cached BLAKE3 wave planner and SARIF/patch-bundle export, and 5-phase atomic renameat WAL journal, alongside measured v0.2.0 ext4 and tmpfs benchmark charts in cyanotype night palette.</desc>
   <metadata>
-    <plate-info license="MIT" copyright="Copyright (c) 2026 pb-commits-it" revision="0.1.0" date="2026-12-29"/>
+    <plate-info license="MIT" copyright="Copyright (c) 2026 pb-commits-it" revision="0.2.0" date="2026-12-30"/>
   </metadata>
   <defs>
     <pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
@@ -37,11 +37,11 @@
   <text x="234" y="56" class="sans muted" font-size="13.5">Zero-FUSE Copy-on-Write Speculative Workspace Engine &amp; Atomic Merkle Merge</text>
   <line x1="870" y1="24" x2="870" y2="90" stroke="#233B66" stroke-width="1"/>
   <text x="886" y="48" class="mono muted" font-size="10.5">RUST 1.85+ · ZERO DAEMON · MIT</text>
-  <text x="886" y="66" class="mono ink" font-size="10.5">REV 0.1.0 · 2026-12-29 · pb-commits-it</text>
+  <text x="886" y="66" class="mono ink" font-size="10.5">REV 0.2.0 · 2026-12-30 · pb-commits-it</text>
   <text x="886" y="81" class="mono cy" font-size="10">HOST: LINUX X86_64 EXT4 / TMPFS (RYZEN 7 9700X)</text>
 
   <!-- Section 1: Architecture Pipeline -->
-  <text x="44" y="118" class="mono muted" font-size="11" letter-spacing="1.2">01 · ISOLATED FORK, MERKLE DIFF &amp; ATOMIC COMMIT PIPELINE</text>
+  <text x="44" y="118" class="mono muted" font-size="11" letter-spacing="1.2">01 · ISOLATED FORK, CHECKPOINT, QUOTA, WAVE PLANNER &amp; ATOMIC COMMIT PIPELINE</text>
 
   <!-- Dashed Trust Boundary -->
   <rect x="208" y="130" width="548" height="236" rx="4" fill="#2C1E2A" fill-opacity="0.35" stroke="#EE5C40" stroke-width="1.25" stroke-dasharray="6 4"/>
@@ -51,15 +51,16 @@
   <rect x="44" y="164" width="144" height="176" rx="3" fill="#102247" stroke="#9DB0CF" stroke-width="1.15"/>
   <rect x="44" y="164" width="144" height="24" fill="#1B3468"/>
   <text x="54" y="180" class="mono ink" font-size="10.5" font-weight="600">WORKSPACE ROOT</text>
-  <text x="54" y="206" class="mono ink" font-size="10.5">src/</text>
-  <text x="54" y="222" class="mono muted" font-size="10">node_modules/</text>
-  <text x="54" y="238" class="mono muted" font-size="10">target/  .venv/</text>
-  <line x1="54" y1="250" x2="178" y2="250" stroke="#233B66" stroke-width="1"/>
-  <text x="54" y="268" class="mono cy" font-size="10">.cow-wt/</text>
-  <text x="54" y="283" class="mono muted" font-size="9.5">├ base/ (0444 ro)</text>
-  <text x="54" y="297" class="mono muted" font-size="9.5">├ forks/ &amp; tmp/</text>
-  <text x="54" y="311" class="mono muted" font-size="9.5">├ tx/ (WAL)</text>
-  <text x="54" y="325" class="mono muted" font-size="9.5">└ pool.lock</text>
+  <text x="54" y="204" class="mono ink" font-size="10.5">src/</text>
+  <text x="54" y="219" class="mono muted" font-size="10">node_modules/</text>
+  <text x="54" y="234" class="mono muted" font-size="10">target/  .venv/</text>
+  <line x1="54" y1="245" x2="178" y2="245" stroke="#233B66" stroke-width="1"/>
+  <text x="54" y="261" class="mono cy" font-size="10">.cow-wt/ (v2)</text>
+  <text x="54" y="275" class="mono muted" font-size="9.2">├ base/ (0444 ro)</text>
+  <text x="54" y="289" class="mono muted" font-size="9.2">├ forks/ &amp; tmp/</text>
+  <text x="54" y="303" class="mono muted" font-size="9.2">├ ckpt/ &amp; leases/</text>
+  <text x="54" y="317" class="mono muted" font-size="9.2">├ tx/ (WAL)</text>
+  <text x="54" y="331" class="mono muted" font-size="9.2">└ pool.lock</text>
 
   <line x1="188" y1="250" x2="220" y2="250" stroke="#E9E6DD" stroke-width="1.4" marker-end="url(#arr-ink-d)"/>
 
@@ -75,7 +76,7 @@
   <text x="244" y="275" class="sans muted" font-size="9.2">ioctl(FICLONE) + futimens mtime sync</text>
   <rect x="236" y="290" width="210" height="40" rx="2" fill="#0D1D3D" stroke="#9DB0CF" stroke-width="1"/>
   <text x="244" y="305" class="mono ink" font-size="10" font-weight="600">HardlinkCow (ext4 / tmpfs)</text>
-  <text x="244" y="321" class="sans muted" font-size="9.2">0444/0555 farm + base_ino guard</text>
+  <text x="244" y="321" class="sans muted" font-size="9.2">0444/0555 + retired_base_inodes guard</text>
 
   <line x1="458" y1="250" x2="482" y2="250" stroke="#6F9BFF" stroke-width="1.4" marker-end="url(#arr-cy-d)"/>
 
@@ -84,53 +85,53 @@
   <rect x="486" y="164" width="254" height="24" fill="#1B3468"/>
   <text x="496" y="180" class="mono ink" font-size="10.5" font-weight="600">N PARALLEL FORKS (rayon)</text>
   <rect x="498" y="198" width="230" height="26" rx="2" fill="#0D1D3D" stroke="#233B66"/>
-  <text x="506" y="215" class="mono ink" font-size="9.5">agent-0 · TMPDIR=.cow-wt/tmp/agent-0</text>
+  <text x="506" y="215" class="mono ink" font-size="9.2">agent-0 · TMPDIR + flock lease (Busy)</text>
   <rect x="498" y="230" width="230" height="26" rx="2" fill="#0D1D3D" stroke="#233B66"/>
-  <text x="506" y="247" class="mono ink" font-size="9.5">agent-1 · COW_FORK_ID=agent-1</text>
+  <text x="506" y="247" class="mono ink" font-size="9.2">agent-1 · WorkspaceQuota adaptive poll</text>
   <rect x="498" y="262" width="230" height="26" rx="2" fill="#0D1D3D" stroke="#233B66"/>
-  <text x="506" y="279" class="mono muted" font-size="9.5">... up to 32+ concurrent sandboxes</text>
+  <text x="506" y="279" class="mono cy" font-size="9.2">ckpt stack (64/fork) · objects/blake3</text>
   <text x="498" y="308" class="sans muted" font-size="9.5">Direct exec (no shell); 1 MiB/stream pipe cap;</text>
-  <text x="498" y="324" class="sans vm" font-size="9.8">blocks escape, FIFO, socket &amp; O_RDWR.</text>
+  <text x="498" y="324" class="sans vm" font-size="9.6">waitid+killpg reap; blocks FIFO/ext-link.</text>
 
   <line x1="740" y1="250" x2="770" y2="250" stroke="#E9E6DD" stroke-width="1.4" marker-end="url(#arr-ink-d)"/>
 
-  <!-- Node 4: Stat-Cached BLAKE3 & 3-Way Solver -->
+  <!-- Node 4: Stat-Cached BLAKE3 Wave Planner & Export -->
   <rect x="774" y="164" width="184" height="176" rx="3" fill="#102247" stroke="#6F9BFF" stroke-width="1.2"/>
   <rect x="774" y="164" width="184" height="24" fill="#1F3FA8"/>
-  <text x="784" y="180" class="mono ink" font-size="10.5" font-weight="600">BLAKE3 MERKLE SOLVER</text>
-  <text x="784" y="206" class="sans ink" font-size="11" font-weight="600">Stat-Cache + Racy Guard</text>
-  <text x="784" y="222" class="mono muted" font-size="9.5">skip if mtime &lt; floor-20ms</text>
-  <text x="784" y="236" class="mono muted" font-size="9.5">&amp;&amp; ctime &lt;= fork_end</text>
-  <line x1="784" y1="248" x2="948" y2="248" stroke="#233B66"/>
-  <text x="784" y="266" class="sans ink" font-size="11" font-weight="600">Commutative N-Way Merge</text>
-  <text x="784" y="282" class="mono vm" font-size="9.5">• ModifyModify / ModDel</text>
-  <text x="784" y="296" class="mono vm" font-size="9.5">• AddAddDivergent / D-F</text>
-  <text x="784" y="310" class="mono vm" font-size="9.5">• HardlinkInPlaceViolation</text>
-  <text x="784" y="326" class="mono cy" font-size="9.5">excludes ephemera globs</text>
+  <text x="784" y="180" class="mono ink" font-size="10.2" font-weight="600">BLAKE3 PLANNER &amp; EXPORT</text>
+  <text x="784" y="205" class="sans ink" font-size="10.8" font-weight="600">Stat-Cache + Wave Plan</text>
+  <text x="784" y="220" class="mono muted" font-size="9.2">11 ConflictKinds · waves</text>
+  <text x="784" y="234" class="mono muted" font-size="9.2">--expect-plan digest pin</text>
+  <line x1="784" y1="245" x2="948" y2="245" stroke="#233B66"/>
+  <text x="784" y="262" class="sans ink" font-size="10.8" font-weight="600">Deterministic Artifacts</text>
+  <text x="784" y="278" class="mono cy" font-size="9.2">• Canonical JSON diff</text>
+  <text x="784" y="293" class="mono cy" font-size="9.2">• SARIF 2.1.0 (COW001..14)</text>
+  <text x="784" y="308" class="mono vm" font-size="9.2">• Single-FD Patch Bundles</text>
+  <text x="784" y="325" class="mono muted" font-size="9.2">excludes ephemera globs</text>
 
   <line x1="958" y1="250" x2="984" y2="250" stroke="#E9E6DD" stroke-width="1.4" marker-end="url(#arr-ink-d)"/>
 
   <!-- Node 5: Atomic WAL Journal -->
   <rect x="988" y="164" width="168" height="176" rx="3" fill="#102247" stroke="#9DB0CF" stroke-width="1.15"/>
   <rect x="988" y="164" width="168" height="24" fill="#1B3468"/>
-  <text x="998" y="180" class="mono ink" font-size="10.5" font-weight="600">ATOMIC WAL JOURNAL</text>
+  <text x="998" y="180" class="mono ink" font-size="10.2" font-weight="600">5-PHASE WAL JOURNAL</text>
   <text x="998" y="206" class="mono cy" font-size="10" font-weight="600">1. Prepared</text>
-  <text x="998" y="220" class="sans muted" font-size="10">stage + BLAKE3 + fsync</text>
-  <text x="998" y="242" class="mono cy" font-size="10" font-weight="600">2. Applying</text>
-  <text x="998" y="256" class="sans muted" font-size="10">renameat backup &amp; swap</text>
+  <text x="998" y="220" class="sans muted" font-size="9.8">stage + BLAKE3 + fsync</text>
+  <text x="998" y="242" class="mono cy" font-size="10" font-weight="600">2. Applying (5-Phase)</text>
+  <text x="998" y="256" class="sans muted" font-size="9.8">Dir&lt;-&gt;NonDir + NOREPLACE</text>
   <text x="998" y="278" class="mono ink" font-size="10" font-weight="600">3. Committed</text>
-  <text x="998" y="292" class="sans muted" font-size="10">fsync dirs + base sync</text>
+  <text x="998" y="292" class="sans muted" font-size="9.8">fsync dirs + verified base</text>
   <line x1="998" y1="304" x2="1146" y2="304" stroke="#EE5C40" stroke-dasharray="3 2"/>
-  <text x="998" y="321" class="mono vm" font-size="9.5">Fault/Crash -&gt; Rollback</text>
+  <text x="998" y="321" class="mono vm" font-size="9.3">Crash -&gt; Rollback (ckpt+tx)</text>
 
   <!-- Rollback feedback line -->
   <path d="M 1072 340 L 1072 378 L 116 378 L 116 346" fill="none" stroke="#EE5C40" stroke-width="1.15" stroke-dasharray="4 3" marker-end="url(#arr-vm-d)"/>
-  <text x="510" y="393" class="mono vm" font-size="10">All-or-nothing commit or idempotent renameat rollback on mid-apply fault / restart</text>
+  <text x="438" y="393" class="mono vm" font-size="9.8">All-or-nothing 5-phase commit, RENAME_EXCHANGE checkpoint rollback &amp; crash recovery on restart</text>
 
   <line x1="44" y1="410" x2="1156" y2="410" stroke="#233B66" stroke-width="1"/>
 
   <!-- Section 2: Measured Benchmark Telemetry -->
-  <text x="44" y="434" class="mono muted" font-size="11" letter-spacing="1.2">02 · MEASURED 32-FORK TELEMETRY (AMD RYZEN 7 9700X · LINUX 7.0 X86_64 · RELEASE BUILD)</text>
+  <text x="44" y="434" class="mono muted" font-size="11" letter-spacing="1.2">02 · MEASURED v0.2.0 32-FORK TELEMETRY (AMD RYZEN 7 9700X · LINUX 7.0 X86_64 · RELEASE)</text>
 
   <!-- Left Chart -->
   <rect x="44" y="448" width="536" height="248" rx="3" fill="#102247" stroke="#233B66" stroke-width="1"/>
@@ -140,7 +141,7 @@
   <text x="60" y="516" class="mono ink" font-size="10.5">4,000 files · 256 MiB cache (n=5)</text>
   <text x="60" y="534" class="mono muted" font-size="9.5">Naive 32x copy</text>
   <rect x="176" y="523" width="320" height="14" fill="#2A4475"/>
-  <text x="504" y="534" class="mono ink" font-size="10">8,220 MiB</text>
+  <text x="504" y="534" class="mono ink" font-size="10">8,221 MiB</text>
 
   <text x="60" y="554" class="mono cy" font-size="9.5">ext4 HardlinkCow</text>
   <rect x="176" y="543" width="4" height="14" fill="#6F9BFF"/>
@@ -148,7 +149,7 @@
 
   <text x="60" y="574" class="mono cy" font-size="9.5">tmpfs HardlinkCow</text>
   <rect x="176" y="563" width="2" height="14" fill="#6F9BFF"/>
-  <text x="188" y="574" class="mono cy" font-size="10">0.004 MiB (99.99995% saved)</text>
+  <text x="188" y="574" class="mono cy" font-size="10">0.008 MiB (99.9999% saved)</text>
 
   <line x1="60" y1="590" x2="564" y2="590" stroke="#1E3560"/>
   <text x="60" y="610" class="mono ink" font-size="10.5">10,000 files · 512 MiB cache (n=3)</text>
@@ -160,46 +161,56 @@
   <rect x="176" y="637" width="5" height="14" fill="#6F9BFF"/>
   <text x="189" y="648" class="mono cy" font-size="10" font-weight="600">14.63 MiB (99.91% saved)</text>
 
-  <text x="60" y="681" class="mono muted" font-size="9.5">Stat-cache hit rate on untouched warm diff: 100.0% across all runs.</text>
+  <text x="60" y="681" class="mono muted" font-size="9.5">Warm diff cache hit: 100.0% · Patch bundle verify median: 0.21–0.89 ms.</text>
 
   <!-- Right Panel -->
   <rect x="600" y="448" width="556" height="248" rx="3" fill="#102247" stroke="#233B66" stroke-width="1"/>
-  <text x="616" y="470" class="sans ink" font-size="13" font-weight="600">Wall-Clock Latency Spread &amp; Backend Matrix (ms)</text>
+  <text x="616" y="470" class="sans ink" font-size="13" font-weight="600">Wall-Clock Latency Spread &amp; v0.2.0 Operations (ms, median)</text>
   <text x="616" y="486" class="mono muted" font-size="10">Measured on ext4 / tmpfs; unmeasured filesystems explicitly bracketed</text>
 
-  <line x1="616" y1="498" x2="1140" y2="498" stroke="#9DB0CF" stroke-width="1.1"/>
-  <text x="620" y="513" class="mono ink" font-size="9.5" font-weight="600">WORKLOAD / BACKEND</text>
-  <text x="832" y="513" class="mono ink" font-size="9.5" font-weight="600">FORK TOTAL</text>
-  <text x="942" y="513" class="mono ink" font-size="9.5" font-weight="600">DIFF</text>
-  <text x="1036" y="513" class="mono ink" font-size="9.5" font-weight="600">MERGE</text>
-  <line x1="616" y1="521" x2="1140" y2="521" stroke="#233B66"/>
+  <line x1="616" y1="498" x2="1144" y2="498" stroke="#9DB0CF" stroke-width="1.1"/>
+  <text x="618" y="513" class="mono ink" font-size="9" font-weight="600">WORKLOAD</text>
+  <text x="778" y="513" class="mono ink" font-size="9" font-weight="600">FORK</text>
+  <text x="844" y="513" class="mono ink" font-size="9" font-weight="600">DIFF</text>
+  <text x="902" y="513" class="mono ink" font-size="9" font-weight="600">PLAN</text>
+  <text x="964" y="513" class="mono ink" font-size="9" font-weight="600">CKPT</text>
+  <text x="1032" y="513" class="mono ink" font-size="9" font-weight="600">EXPORT</text>
+  <text x="1094" y="513" class="mono ink" font-size="9" font-weight="600">MERGE</text>
+  <line x1="616" y1="521" x2="1144" y2="521" stroke="#233B66"/>
 
-  <text x="620" y="541" class="mono ink" font-size="10">ext4 · 2k / 64 MiB · 16f (n=1)</text>
-  <text x="832" y="541" class="mono cy" font-size="10">162.1 ms</text>
-  <text x="942" y="541" class="mono ink" font-size="10">54.3 ms</text>
-  <text x="1036" y="541" class="mono ink" font-size="10">94.5 ms</text>
-  <line x1="616" y1="550" x2="1140" y2="550" stroke="#192F59"/>
+  <text x="618" y="541" class="mono ink" font-size="9.2">ext4 4k/256M 32f (n=5)</text>
+  <text x="778" y="541" class="mono cy" font-size="9.2" font-weight="600">1,280.0</text>
+  <text x="778" y="553" class="mono muted" font-size="8">(810–2,145)</text>
+  <text x="844" y="541" class="mono ink" font-size="9.2">86.8</text>
+  <text x="902" y="541" class="mono ink" font-size="9.2">287.6</text>
+  <text x="964" y="541" class="mono ink" font-size="9.2">2,293.3</text>
+  <text x="1032" y="541" class="mono ink" font-size="9.2">647.5</text>
+  <text x="1094" y="541" class="mono ink" font-size="9.2">1,850.6</text>
+  <line x1="616" y1="562" x2="1144" y2="562" stroke="#192F59"/>
 
-  <text x="620" y="570" class="mono ink" font-size="10">ext4 · 4k / 256 MiB · 32f (n=5)</text>
-  <text x="832" y="570" class="mono cy" font-size="10" font-weight="600">485.0 ms</text>
-  <text x="832" y="582" class="mono muted" font-size="8.5">(414.4–586.4)</text>
-  <text x="942" y="570" class="mono ink" font-size="10">189.1 ms</text>
-  <text x="1036" y="570" class="mono ink" font-size="10">302.9 ms</text>
-  <line x1="616" y1="590" x2="1140" y2="590" stroke="#192F59"/>
+  <text x="618" y="581" class="mono ink" font-size="9.2">tmpfs 4k/256M 32f (n=1)</text>
+  <text x="778" y="581" class="mono cy" font-size="9.2" font-weight="600">44.1</text>
+  <text x="844" y="581" class="mono ink" font-size="9.2">25.3</text>
+  <text x="902" y="581" class="mono ink" font-size="9.2">122.2</text>
+  <text x="964" y="581" class="mono ink" font-size="9.2">83.0</text>
+  <text x="1032" y="581" class="mono ink" font-size="9.2">51.9</text>
+  <text x="1094" y="581" class="mono ink" font-size="9.2">75.1</text>
+  <line x1="616" y1="591" x2="1144" y2="591" stroke="#192F59"/>
 
-  <text x="620" y="609" class="mono ink" font-size="10">tmpfs · 4k / 256 MiB · 32f (n=1)</text>
-  <text x="832" y="609" class="mono cy" font-size="10" font-weight="600">209.5 ms</text>
-  <text x="942" y="609" class="mono ink" font-size="10">109.6 ms</text>
-  <text x="1036" y="609" class="mono ink" font-size="10">268.3 ms</text>
-  <line x1="616" y1="618" x2="1140" y2="618" stroke="#192F59"/>
+  <text x="618" y="611" class="mono ink" font-size="9.2">ext4 10k/512M 32f (n=3)</text>
+  <text x="778" y="611" class="mono cy" font-size="9.2" font-weight="600">2,037.7</text>
+  <text x="778" y="623" class="mono muted" font-size="8">(1,889–3,136)</text>
+  <text x="844" y="611" class="mono ink" font-size="9.2">86.2</text>
+  <text x="902" y="611" class="mono ink" font-size="9.2">634.3</text>
+  <text x="964" y="611" class="mono ink" font-size="9.2">2,183.6</text>
+  <text x="1032" y="611" class="mono ink" font-size="9.2">586.5</text>
+  <text x="1094" y="611" class="mono ink" font-size="9.2">2,487.8</text>
+  <line x1="616" y1="632" x2="1144" y2="632" stroke="#192F59"/>
 
-  <text x="620" y="638" class="mono ink" font-size="10">ext4 · 10k / 512 MiB · 32f (n=3)</text>
-  <text x="832" y="638" class="mono cy" font-size="10">1,616.3 ms</text>
-  <text x="942" y="638" class="mono ink" font-size="10">477.4 ms</text>
-  <text x="1036" y="638" class="mono ink" font-size="10">739.1 ms</text>
-  <line x1="616" y1="648" x2="1140" y2="648" stroke="#233B66"/>
+  <text x="618" y="648" class="mono muted" font-size="8.8">Quota check: 12.1 / 47.8 / 72.5 ms · Rollback: 95.8 / 1,980.1 / 3,355.1 ms</text>
+  <line x1="616" y1="656" x2="1144" y2="656" stroke="#233B66"/>
 
-  <text x="620" y="668" class="mono muted" font-size="9.5">macOS APFS clonefile(2) · Linux Btrfs/XFS FICLONE:</text>
-  <text x="620" y="684" class="mono vm" font-size="9.8">[not measured on ext4 host — mocked locally; native on APFS &amp; Btrfs/XFS]</text>
-  <line x1="620" y1="687" x2="1045" y2="687" stroke="#EE5C40" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="618" y="671" class="mono muted" font-size="9.3">macOS APFS clonefile(2) · Linux Btrfs/XFS FICLONE:</text>
+  <text x="618" y="685" class="mono vm" font-size="9.5">[not measured on ext4 host — mocked locally; native on APFS &amp; Btrfs/XFS]</text>
+  <line x1="618" y1="688" x2="1035" y2="688" stroke="#EE5C40" stroke-width="1" stroke-dasharray="3 2"/>
 </svg>
