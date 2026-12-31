@@ -632,6 +632,41 @@ fn planner_taints_unreadable_chmod_000_fork_without_aborting_healthy_siblings() 
         .is_some_and(|kinds| kinds.contains(&ConflictKind::ForkUnscannable)));
 }
 
+#[test]
+fn planner_wave1_taints_collaborative_symlink_step_budget_overflow() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+    fs::write(dir.path().join("b.txt"), b"b\n").unwrap();
+    let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+    let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+
+    let f0 = pool.fork("s-0").unwrap();
+    let f1 = pool.fork("s-1").unwrap();
+
+    // Each fork alone has 20 symlinks * 2,001 components = 40,020 steps (<= 65,536 base budget),
+    // so both pass per-fork scans. Combined, 40 symlinks total 80,040 steps (> 65,536 budget),
+    // tripping LimitExceeded during the wave-1 combined symlink check.
+    let target_a = format!("{}a.txt", "./".repeat(2000));
+    let target_b = format!("{}b.txt", "./".repeat(2000));
+    for i in 0..20usize {
+        symlink(&target_a, f0.path().join(format!("a_{i:02}"))).unwrap();
+        symlink(&target_b, f1.path().join(format!("b_{i:02}"))).unwrap();
+    }
+
+    let report = pool
+        .plan_merge(&[ForkId("s-0".into()), ForkId("s-1".into())], false)
+        .unwrap();
+    assert_eq!(report.clean_subset, vec![ForkId("s-0".into())]);
+    assert!(report
+        .tainted_forks
+        .get(&ForkId("s-1".into()))
+        .is_some_and(|kinds| kinds.contains(&ConflictKind::SymlinkChainEscape)));
+
+    // Wave 1 clean_subset MUST execute cleanly via real merge_atomic.
+    let receipt = pool.merge_atomic(&report.clean_subset).unwrap();
+    assert_eq!(receipt.files_upserted, 20);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 

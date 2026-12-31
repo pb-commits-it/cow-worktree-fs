@@ -7,7 +7,7 @@ use crate::confinement::{
 };
 use crate::error::CowError;
 use crate::merkle::manifest::{compute_merkle_root, hash_open_regular_file, Manifest, ScanConfig};
-use crate::pool::{hex_root, read_json, validate_fork_label, write_json_atomic};
+use crate::pool::{hex_root, read_json, retired_pin_name, validate_fork_label, write_json_atomic};
 use crate::sys::{
     create_dir_0700, fchmod_dir_fd, now_ns, probe_fs_ctime_ns, renameat2_exchange, set_fd_mtime_ns,
     sync_dir_fd, wait_past_fs_tick, ExchangeResult, ForkLease, PoolLock,
@@ -275,6 +275,7 @@ pub(crate) fn checkpoint_create_locked(
 
         if rec.strategy == CowStrategy::HardlinkCow {
             let base_fd = open_dir_root_nofollow(&pool.meta_dir().join("base"))?;
+            let retired_fd = open_dir_root_nofollow(&pool.meta_dir().join("retired")).ok();
             let tmp_snap_fd = open_dir_at_fd(snaps_fd.as_fd(), &tmp_name, &tmp_snap_path)?;
             let mut updated_entries: Vec<(PathBuf, Option<EntryMeta>)> = Vec::new();
 
@@ -343,7 +344,50 @@ pub(crate) fn checkpoint_create_locked(
                                     }
                                 }
                             }
-                            // Fallback for retired birth-base inodes: link from fork_fd AND immediately
+                            // Also check pool-private `.cow-wt/retired/<dev>-<ino>` (frozen under
+                            // LOCK_EX) for retired birth-base inodes before falling back to fork_fd.
+                            if !linked_verified_base && entry.dev != 0 {
+                                if let Some(rfd) = retired_fd.as_ref() {
+                                    let pin_name = retired_pin_name(entry.dev, entry.ino);
+                                    if let Ok(pin_st) =
+                                        fstatat_nofollow_fd(rfd.as_fd(), &pin_name, rel)
+                                    {
+                                        if pin_st.is_regular()
+                                            && !pin_st.is_writable()
+                                            && pin_st.ino == entry.ino
+                                            && pin_st.dev == entry.dev
+                                        {
+                                            linkat_beneath_fd(
+                                                rfd.as_fd(),
+                                                &pin_name,
+                                                dst_parent_fd.as_fd(),
+                                                leaf,
+                                                rel,
+                                            )?;
+                                            let linked_st = fstatat_nofollow_fd(
+                                                dst_parent_fd.as_fd(),
+                                                leaf,
+                                                rel,
+                                            )?;
+                                            if linked_st.is_regular()
+                                                && !linked_st.is_writable()
+                                                && linked_st.ino == entry.ino
+                                                && linked_st.dev == entry.dev
+                                            {
+                                                linked_verified_base = true;
+                                            } else {
+                                                let _ = unlinkat_fd(
+                                                    dst_parent_fd.as_fd(),
+                                                    leaf,
+                                                    0,
+                                                    rel,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // Fallback for legacy unpinned retired inodes: link from fork_fd AND immediately
                             // verify post-link `(dev, ino)` and read-only mode via `fstatat`.
                             if !linked_verified_base {
                                 if let Ok(src_parent_fd) =

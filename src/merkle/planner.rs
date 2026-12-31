@@ -453,9 +453,7 @@ pub(crate) fn plan_merge_locked(
         };
         let mut trial_symlinks = base_symlinks.clone();
         apply_plan_to_symlink_subgraph(&mut trial_symlinks, &trial_plan);
-        if let Err(CowError::SymlinkEscape { path, target }) =
-            validate_symlink_chains(&trial_symlinks)
-        {
+        if let Err(err) = validate_symlink_chains(&trial_symlinks) {
             let mut involved: Vec<ForkId> = wave1_forks.clone();
             involved.push(cand.id.clone());
             involved.sort();
@@ -466,11 +464,18 @@ pub(crate) fn plan_merge_locked(
                 ConflictKind::SymlinkChainEscape,
             );
             symlink_blocked.insert(cand.id.clone());
+            let (path, detail) = match err {
+                CowError::SymlinkEscape { path, target } => (
+                    path,
+                    format!("collaborative symlink chain escapes root via `{target}`"),
+                ),
+                other => (extract_error_path(&other), other.to_string()),
+            };
             conflicts.push(ConflictDiagnostic {
                 kind: ConflictKind::SymlinkChainEscape,
                 path,
                 involved_forks: involved,
-                detail: format!("collaborative symlink chain escapes root via `{target}`"),
+                detail,
             });
             continue;
         }

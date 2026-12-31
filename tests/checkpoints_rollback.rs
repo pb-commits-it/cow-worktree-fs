@@ -1029,3 +1029,193 @@ fn checkpoint_create_under_concurrent_writes_stays_immutable_and_restorable() {
         }
     }
 }
+
+#[test]
+fn retired_base_inodes_pinned_against_reuse_across_atomic_editor_saves() {
+    // Part A: Two-fork atomic editor-save workflow (Fork B edits & merges x.txt; Fork A repeatedly
+    // saves x.txt via remove+recreate and temp+rename). Because the retired inode stays pinned in
+    // `.cow-wt/retired/<dev>-<ino>`, ext4 cannot recycle its inode number to Fork A's new files,
+    // so every CLI operation succeeds with exit 0 and `.cow-wt/retired/` drains cleanly on discard.
+    {
+        let dir = TempDir::new().unwrap();
+        let ext_out = TempDir::new().unwrap();
+        for (name, body) in [("x.txt", b"base-x\n"), ("y.txt", b"base-y\n")] {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            set_old_mtime(&p, 1_700_000_000);
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        let fa = pool.fork("fork-a").unwrap();
+        let fb = pool.fork("fork-b").unwrap();
+
+        let orig_x_meta = fs::symlink_metadata(fa.path().join("x.txt")).unwrap();
+        let orig_dev = orig_x_meta.dev();
+        let orig_ino = orig_x_meta.ino();
+
+        // Fork B modifies x.txt and merges -> original birth inode is retired and MUST be pinned.
+        fb.write_cow("x.txt", b"fork-b-merged\n").unwrap();
+        pool.merge_atomic(&[ForkId("fork-b".into())]).unwrap();
+
+        let pin_path = dir
+            .path()
+            .join(".cow-wt/retired")
+            .join(format!("{orig_dev}-{orig_ino}"));
+        assert!(
+            pin_path.is_file(),
+            "retired base inode must be pinned at {}",
+            pin_path.display()
+        );
+
+        // Fork A performs repeated atomic editor saves (both `rm` + recreate and `tmp` + `rename`)
+        // on x.txt and sibling files — the exact pattern that triggers ext4 inode recycling when unpinned.
+        for iter in 0..16usize {
+            let x_path = fa.path().join("x.txt");
+            if iter % 2 == 0 {
+                fs::remove_file(&x_path).unwrap();
+                fs::write(&x_path, format!("editor-rm-write-{iter}\n")).unwrap();
+                fs::set_permissions(&x_path, fs::Permissions::from_mode(0o644)).unwrap();
+            } else {
+                let tmp = fa.path().join(format!(".x.txt.swp.{iter}"));
+                fs::write(&tmp, format!("editor-atomic-rename-{iter}\n")).unwrap();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::rename(&tmp, &x_path).unwrap();
+            }
+            let new_ino = fs::symlink_metadata(&x_path).unwrap().ino();
+            assert_ne!(
+                new_ino, orig_ino,
+                "pinned retired inode {orig_ino} must never be recycled to Fork A's new file"
+            );
+            fa.write_cow(
+                format!("z_{iter}.txt"),
+                format!("sibling-payload-{iter}\n").as_bytes(),
+            )
+            .unwrap();
+        }
+
+        // Fork a clean third fork to exercise merge alongside Fork A's active retired birth base.
+        let root = dir.path().to_str().unwrap();
+        let bundle_dir = ext_out.path().join("fork-a-bundle");
+        for args in [
+            vec!["diff", "fork-a"],
+            vec!["fork", "--count", "1", "--prefix", "extra"],
+            vec!["checkpoint", "create", "fork-a", "cp-after-save"],
+            vec!["checkpoint", "rollback", "fork-a", "cp-after-save"],
+            vec!["export", "fork-a", "--out", bundle_dir.to_str().unwrap()],
+        ] {
+            let out = Command::new(cow_wt_bin())
+                .arg("--root")
+                .arg(root)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cow-wt {:?} failed after atomic editor saves: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        fs::write(
+            dir.path().join(".cow-wt/forks/extra-0/extra.txt"),
+            b"extra-clean\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["plan", "extra-0"],
+            vec!["merge", "extra-0"],
+            vec!["discard", "fork-a", "fork-b", "extra-0"],
+        ] {
+            let out = Command::new(cow_wt_bin())
+                .arg("--root")
+                .arg(root)
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "cow-wt {:?} failed: stdout={} stderr={}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Once all forks referencing the retired birth base are discarded, `.cow-wt/retired/` MUST be empty.
+        assert_eq!(
+            fs::read_dir(dir.path().join(".cow-wt/retired"))
+                .unwrap()
+                .count(),
+            0,
+            ".cow-wt/retired/ must have zero leaked pin files after discarding all referencing forks"
+        );
+    }
+
+    // Part B: Three-fork workflow — Fork A saves x.txt cleanly via atomic editor saves while Fork C
+    // retains the original hardlink; a real stealth in-place tamper on Fork C MUST still fail closed
+    // with exit 2 across diff and discard, and force-discarding all holders cleans `.cow-wt/retired/`.
+    {
+        let dir = TempDir::new().unwrap();
+        for (name, body) in [("x.txt", b"orig-x!\n"), ("y.txt", b"orig-y!\n")] {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            set_old_mtime(&p, 1_700_000_000);
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        let handles = pool
+            .fork_batch(&["fa".to_string(), "fb".to_string(), "fc".to_string()])
+            .unwrap();
+
+        handles[1].write_cow("x.txt", b"fb-new!\n").unwrap();
+        pool.merge_atomic(&[ForkId("fb".into())]).unwrap();
+
+        // Fork A does repeated atomic editor saves on x.txt without tripping any false violation.
+        for iter in 0..8usize {
+            let x_path = handles[0].path().join("x.txt");
+            fs::remove_file(&x_path).unwrap();
+            fs::write(&x_path, format!("fa-save-{iter}\n")).unwrap();
+        }
+        let d_a_clean = pool.diff(ForkId("fa".into())).unwrap();
+        assert!(
+            d_a_clean.violations.is_empty(),
+            "Fork A atomic saves must produce zero false violations: {:?}",
+            d_a_clean.violations
+        );
+
+        // Real stealth in-place tamper through surviving hardlink in Fork C MUST still fail closed!
+        stealth_tamper_in_place(&handles[2].path().join("x.txt"), b"EVIL");
+
+        let root = dir.path().to_str().unwrap();
+        let diff_fc = Command::new(cow_wt_bin())
+            .args(["--root", root, "diff", "fc"])
+            .output()
+            .unwrap();
+        assert_eq!(diff_fc.status.code(), Some(2));
+
+        let disc_fb = Command::new(cow_wt_bin())
+            .args(["--root", root, "discard", "fb"])
+            .output()
+            .unwrap();
+        assert_eq!(disc_fb.status.code(), Some(2));
+
+        // Force-discarding all three forks recovers cleanly and drains `.cow-wt/retired/`.
+        let disc_all = Command::new(cow_wt_bin())
+            .args(["--root", root, "discard", "--force", "--all"])
+            .output()
+            .unwrap();
+        assert!(
+            disc_all.status.success(),
+            "discard --force --all failed: {}",
+            String::from_utf8_lossy(&disc_all.stderr)
+        );
+        assert_eq!(
+            fs::read_dir(dir.path().join(".cow-wt/retired"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}

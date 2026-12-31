@@ -2,9 +2,10 @@ use crate::backend::{self, hardlink};
 use crate::checkpoint::{self, CheckpointFaultMode, CheckpointMeta, CheckpointRollbackReceipt};
 use crate::confinement::{
     copy_regular_beneath_verified, fstat_fd, fstatat_beneath_fd, fstatat_nofollow_fd,
-    mkdir_p_beneath_fd, open_dir_beneath_fd, open_dir_root_nofollow, open_fork_root_fd,
-    open_regular_beneath_fd, readlinkat_fd, symlinkat_fd, unlinkat_fd, validate_relative_path,
-    verify_regular_beneath_fd, write_file_beneath,
+    linkat_beneath_fd, mkdir_p_beneath_fd, open_dir_beneath_fd, open_dir_root_nofollow,
+    open_file_read_at_fd, open_fork_root_fd, open_regular_beneath_fd, read_dir_fd_entries,
+    readlinkat_fd, symlinkat_fd, unlinkat_fd, validate_relative_path, verify_regular_beneath_fd,
+    write_file_beneath,
 };
 use crate::error::{CowError, SpecialFilePolicy};
 use crate::export::{self, BundleReceipt, CanonicalDiffReport, SarifLog};
@@ -29,9 +30,10 @@ use crate::{CowStrategy, EntryKind, EntryMeta, ForkId, MergeConflict};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 /// Default ephemera globs excluded from diffs and merges unless `--include-ephemera` is passed.
@@ -380,6 +382,7 @@ impl WorkspacePool {
         create_dir_0700(&meta_dir.join("tx"))?;
         create_dir_0700(&meta_dir.join("checkpoints"))?;
         create_dir_0700(&meta_dir.join("leases"))?;
+        create_dir_0700(&meta_dir.join("retired"))?;
         let _lock = PoolLock::acquire_exclusive(&meta_dir.join("pool.lock"))?;
 
         let state_path = meta_dir.join("state.json");
@@ -393,6 +396,11 @@ impl WorkspacePool {
                 let recovered_committed = recover_pending_transactions(&root, &meta_dir)?;
                 let mut state_dirty = false;
                 let cur_base = if recovered_committed {
+                    // Pin every live base inode referenced by any active fork's birth base BEFORE
+                    // rebuilding `.cow-wt/base/` so ext4 cannot recycle retired inode numbers.
+                    if selected == CowStrategy::HardlinkCow && !state.forks.is_empty() {
+                        pin_all_referenced_base_inodes(&meta_dir, &state, &old_base)?;
+                    }
                     let rebuilt = rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
                     if selected == CowStrategy::HardlinkCow {
                         record_retired_inodes_for_active_births(
@@ -851,9 +859,19 @@ impl WorkspacePool {
             }
         }
 
-        // Verify every retired base inode across active forks AND their checkpoints referencing that birth base.
-        for ret in &state.retired_base_inodes {
-            self.verify_retired_inode_across_holders(state, ret)?;
+        // Verify every retired base inode (preferring its pinned link in `.cow-wt/retired/`
+        // with legacy fallback across active forks and checkpoints).
+        if !state.retired_base_inodes.is_empty() {
+            let retired_fd = open_dir_root_nofollow(&self.meta_dir.join("retired")).ok();
+            let birth_watermarks = self.compute_birth_watermarks(state)?;
+            for ret in &state.retired_base_inodes {
+                self.verify_retired_inode(
+                    state,
+                    retired_fd.as_ref().map(|f| f.as_fd()),
+                    &birth_watermarks,
+                    ret,
+                )?;
+            }
         }
         Ok(())
     }
@@ -867,8 +885,75 @@ impl WorkspacePool {
         base: &Manifest,
     ) -> Result<(), CowError> {
         self.verify_hardlink_inodes_readonly_locked(lock, state, base)?;
-        prune_unreferenced_retired_inodes(state);
+        prune_unreferenced_retired_inodes(&self.meta_dir, state);
         Ok(())
+    }
+
+    fn compute_birth_watermarks(
+        &self,
+        state: &PoolState,
+    ) -> Result<BTreeMap<String, i128>, CowError> {
+        let base_wm = state.effective_base_ctime_watermark_ns();
+        let mut by_birth: BTreeMap<String, i128> = BTreeMap::new();
+        for rec in state.forks.values() {
+            let entry = by_birth
+                .entry(rec.birth_merkle_root.clone())
+                .or_insert(base_wm);
+            *entry = (*entry).min(rec.effective_ctime_watermark_ns());
+            if let Some(stack) = checkpoint::load_stack_if_exists(&self.meta_dir, rec.id.as_str())?
+            {
+                for cp in &stack.checkpoints {
+                    *entry = (*entry).min(cp.ctime_watermark_ns);
+                }
+            }
+        }
+        Ok(by_birth)
+    }
+
+    fn verify_retired_inode(
+        &self,
+        state: &PoolState,
+        retired_fd: Option<BorrowedFd<'_>>,
+        birth_watermarks: &BTreeMap<String, i128>,
+        ret: &RetiredBaseInode,
+    ) -> Result<(), CowError> {
+        if ret.dev != 0 {
+            if let Some(rfd) = retired_fd {
+                let pin_name = retired_pin_name(ret.dev, ret.ino);
+                if let Ok(mut file) = open_file_read_at_fd(rfd, &pin_name, &ret.path) {
+                    let stat = fstat_fd(file.as_fd(), &ret.path)?;
+                    if stat.dev == ret.dev && stat.ino == ret.ino {
+                        // When `nlink <= 1`, only this pool-private pin holds the inode (zero
+                        // active forks or checkpoints share it), so it cannot poison any live
+                        // workspace while remaining pinned to block filesystem inode recycling.
+                        if stat.nlink <= 1 {
+                            return Ok(());
+                        }
+                        let watermark = birth_watermarks
+                            .get(&ret.birth_merkle_root)
+                            .copied()
+                            .unwrap_or_else(|| state.effective_base_ctime_watermark_ns());
+                        let writable = stat.is_writable();
+                        if writable
+                            || stat.size != ret.size
+                            || stat.mtime_ns != ret.mtime_ns
+                            || stat.ctime_ns > watermark
+                        {
+                            let actual_hash = hash_open_regular_file(&mut file, &ret.path)?;
+                            if actual_hash != ret.blake3 || writable {
+                                return Err(CowError::HardlinkInPlaceViolation {
+                                    path: ret.path.clone(),
+                                    base_ino: ret.ino,
+                                });
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // Fallback for legacy states lacking a pinned `.cow-wt/retired/` link.
+        self.verify_retired_inode_across_holders(state, ret)
     }
 
     fn verify_retired_inode_across_holders(
@@ -922,7 +1007,7 @@ impl WorkspacePool {
         for rec in state.forks.values_mut() {
             rec.ctime_watermark_ns = rec.effective_ctime_watermark_ns().max(new_ctime_ns);
         }
-        prune_unreferenced_retired_inodes(state);
+        prune_unreferenced_retired_inodes(&self.meta_dir, state);
 
         // Advance per-checkpoint watermarks in each active fork's `stack.json`.
         for fork_id in state.forks.keys() {
@@ -955,6 +1040,12 @@ impl WorkspacePool {
     ) -> Result<Vec<MergeConflict>, CowError> {
         let base_dir = self.meta_dir.join("base");
         let base_fd = open_dir_root_nofollow(&base_dir)?;
+        let retired_fd = open_dir_root_nofollow(&self.meta_dir.join("retired")).ok();
+        let birth_watermarks = if state.retired_base_inodes.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.compute_birth_watermarks(state)?
+        };
         let racy_floor = fork_start_ns.saturating_sub(RACY_MTIME_MARGIN_NS);
         let mut violations = Vec::new();
         let mut flagged: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1003,13 +1094,19 @@ impl WorkspacePool {
                 }
             }
             if !checked_live_base {
-                // Inode was retired from `.cow-wt/base/` by a later merge; verify any surviving
-                // holder in sibling forks or checkpoints so unlinking in the tampering fork cannot hide it.
+                // Inode was retired from `.cow-wt/base/` by a later merge; verify its pinned
+                // `.cow-wt/retired/` link (or legacy holder fallback) so unlinking in the
+                // tampering fork cannot hide an in-place mutation.
                 if let Some(ret) = state.retired_base_inodes.iter().find(|r| {
                     r.birth_merkle_root == birth_hex && r.path == *rel && r.ino == base_meta.ino
                 }) {
-                    if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
-                        self.verify_retired_inode_across_holders(state, ret)
+                    if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
+                        .verify_retired_inode(
+                            state,
+                            retired_fd.as_ref().map(|f| f.as_fd()),
+                            &birth_watermarks,
+                            ret,
+                        )
                     {
                         flagged.insert(path.clone());
                         violations.push(MergeConflict::HardlinkInPlaceViolation { path, base_ino });
@@ -1168,7 +1265,7 @@ impl WorkspacePool {
             );
             state.forks.remove(fork.as_str());
         }
-        prune_unreferenced_retired_inodes(&mut state);
+        prune_unreferenced_retired_inodes(&self.meta_dir, &mut state);
         if verified_clean {
             let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
             wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
@@ -1663,6 +1760,12 @@ impl WorkspacePool {
         // pool metadata leaves the Committed journal in `.cow-wt/tx/` for next-open recovery and
         // MUST surface as `PostCommitBaseSyncFailed` so callers know root mutations committed.
         let res = (|| -> Result<(), CowError> {
+            // Pin retiring `.cow-wt/base/` inodes referenced by active birth bases into
+            // `.cow-wt/retired/<dev>-<ino>` BEFORE `sync_base_after_commit` unlinks/replaces them
+            // so the filesystem cannot recycle their inode numbers to newly created fork files.
+            if self.strategy == CowStrategy::HardlinkCow && !state.forks.is_empty() {
+                pin_retiring_base_inodes_for_plan(&self.meta_dir, state, old_base_snapshot, plan)?;
+            }
             sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, plan, base)?;
             store_base_snapshot(&self.meta_dir, base)?;
             if self.strategy == CowStrategy::HardlinkCow {
@@ -2012,6 +2115,198 @@ fn map_post_commit_error(default_path: &Path, err: CowError) -> CowError {
     }
 }
 
+pub(crate) fn retired_pin_name(dev: u64, ino: u64) -> OsString {
+    OsString::from(format!("{dev}-{ino}"))
+}
+
+struct ActiveBirthInodes {
+    dev_inos: HashSet<(u64, u64)>,
+    legacy_inos: HashSet<u64>,
+    paths: BTreeSet<PathBuf>,
+}
+
+fn collect_active_birth_inodes(
+    meta_dir: &Path,
+    state: &PoolState,
+    old_base: &Manifest,
+) -> Result<ActiveBirthInodes, CowError> {
+    let active_births: BTreeSet<&str> = state
+        .forks
+        .values()
+        .filter(|f| !f.birth_merkle_root.is_empty())
+        .map(|f| f.birth_merkle_root.as_str())
+        .collect();
+    let mut dev_inos: HashSet<(u64, u64)> = HashSet::new();
+    let mut legacy_inos: HashSet<u64> = HashSet::new();
+    let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let old_base_hex = hex_root(&old_base.merkle_root);
+
+    for birth_hex in active_births {
+        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
+        let birth_manifest = if p.is_file() {
+            read_json(&p)?
+        } else if birth_hex == old_base_hex {
+            old_base.clone()
+        } else {
+            continue;
+        };
+        for (rel, meta) in &birth_manifest.entries {
+            if matches!(meta.kind, EntryKind::Regular { .. }) {
+                if meta.dev != 0 {
+                    dev_inos.insert((meta.dev, meta.ino));
+                } else {
+                    legacy_inos.insert(meta.ino);
+                }
+                paths.insert(rel.clone());
+            }
+        }
+    }
+    Ok(ActiveBirthInodes {
+        dev_inos,
+        legacy_inos,
+        paths,
+    })
+}
+
+fn pin_base_entry_if_referenced(
+    base_fd: BorrowedFd<'_>,
+    retired_fd: BorrowedFd<'_>,
+    retired_dir: &Path,
+    rel: &Path,
+    dev_inos: &HashSet<(u64, u64)>,
+    legacy_inos: &HashSet<u64>,
+) -> Result<bool, CowError> {
+    let Some(leaf) = rel.file_name() else {
+        return Ok(false);
+    };
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let Ok(parent_fd) = open_dir_beneath_fd(base_fd, parent) else {
+        return Ok(false);
+    };
+    let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel) else {
+        return Ok(false);
+    };
+    if !stat.is_regular() {
+        return Ok(false);
+    }
+    if !dev_inos.contains(&(stat.dev, stat.ino)) && !legacy_inos.contains(&stat.ino) {
+        return Ok(false);
+    }
+    let pin_name = retired_pin_name(stat.dev, stat.ino);
+    if let Ok(existing) = fstatat_nofollow_fd(retired_fd, &pin_name, retired_dir) {
+        if existing.is_regular() && existing.dev == stat.dev && existing.ino == stat.ino {
+            return Ok(false);
+        }
+    }
+    match linkat_beneath_fd(parent_fd.as_fd(), leaf, retired_fd, &pin_name, rel) {
+        Ok(()) => Ok(true),
+        Err(CowError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            if let Ok(existing) = fstatat_nofollow_fd(retired_fd, &pin_name, retired_dir) {
+                if existing.is_regular() && existing.dev == stat.dev && existing.ino == stat.ino {
+                    return Ok(false);
+                }
+            }
+            Err(CowError::CorruptedMetadata(format!(
+                "retired pin collision for `{}` at `{}`",
+                rel.display(),
+                pin_name.to_string_lossy()
+            )))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn pin_retiring_base_inodes_for_plan(
+    meta_dir: &Path,
+    state: &PoolState,
+    old_base: &Manifest,
+    plan: &MergePlan,
+) -> Result<(), CowError> {
+    if state.forks.is_empty() {
+        return Ok(());
+    }
+    let active = collect_active_birth_inodes(meta_dir, state, old_base)?;
+    if active.dev_inos.is_empty() && active.legacy_inos.is_empty() {
+        return Ok(());
+    }
+    let base_dir = meta_dir.join("base");
+    let Ok(base_fd) = open_dir_root_nofollow(&base_dir) else {
+        return Ok(());
+    };
+    let retired_dir = meta_dir.join("retired");
+    create_dir_0700(&retired_dir)?;
+    let retired_fd = open_dir_root_nofollow(&retired_dir)?;
+
+    let mut pinned_any = false;
+    for rel in plan
+        .pre_mkdir_deletes
+        .iter()
+        .chain(plan.deletes.iter())
+        .chain(plan.upserts.iter().map(|u| &u.path))
+    {
+        if pin_base_entry_if_referenced(
+            base_fd.as_fd(),
+            retired_fd.as_fd(),
+            &retired_dir,
+            rel,
+            &active.dev_inos,
+            &active.legacy_inos,
+        )? {
+            pinned_any = true;
+        }
+    }
+    if pinned_any {
+        sync_dir_fd(retired_fd.as_fd(), &retired_dir)?;
+    }
+    Ok(())
+}
+
+fn pin_all_referenced_base_inodes(
+    meta_dir: &Path,
+    state: &PoolState,
+    old_base: &Manifest,
+) -> Result<(), CowError> {
+    if state.forks.is_empty() {
+        return Ok(());
+    }
+    let mut active = collect_active_birth_inodes(meta_dir, state, old_base)?;
+    if active.dev_inos.is_empty() && active.legacy_inos.is_empty() {
+        return Ok(());
+    }
+    for (rel, meta) in &old_base.entries {
+        if matches!(meta.kind, EntryKind::Regular { .. }) {
+            active.paths.insert(rel.clone());
+        }
+    }
+    let base_dir = meta_dir.join("base");
+    let Ok(base_fd) = open_dir_root_nofollow(&base_dir) else {
+        return Ok(());
+    };
+    let retired_dir = meta_dir.join("retired");
+    create_dir_0700(&retired_dir)?;
+    let retired_fd = open_dir_root_nofollow(&retired_dir)?;
+
+    let mut pinned_any = false;
+    for rel in &active.paths {
+        if pin_base_entry_if_referenced(
+            base_fd.as_fd(),
+            retired_fd.as_fd(),
+            &retired_dir,
+            rel,
+            &active.dev_inos,
+            &active.legacy_inos,
+        )? {
+            pinned_any = true;
+        }
+    }
+    if pinned_any {
+        sync_dir_fd(retired_fd.as_fd(), &retired_dir)?;
+    }
+    Ok(())
+}
+
 fn record_retired_inodes_for_active_births(
     meta_dir: &Path,
     state: &mut PoolState,
@@ -2025,9 +2320,14 @@ fn record_retired_inodes_for_active_births(
         .map(|f| f.birth_merkle_root.clone())
         .collect();
     if active_births.is_empty() {
-        prune_unreferenced_retired_inodes(state);
+        prune_unreferenced_retired_inodes(meta_dir, state);
         return Ok(());
     }
+    let base_dir = meta_dir.join("base");
+    let fallback_dev = open_dir_root_nofollow(&base_dir)
+        .and_then(|fd| fstat_fd(fd.as_fd(), &base_dir))
+        .map(|s| s.dev)
+        .unwrap_or(0);
     let old_base_hex = hex_root(&old_base.merkle_root);
     for birth_hex in active_births {
         let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
@@ -2038,9 +2338,15 @@ fn record_retired_inodes_for_active_births(
         } else {
             continue;
         };
-        record_retired_inodes_from_manifest(state, &birth_hex, &birth_manifest, new_base);
+        record_retired_inodes_from_manifest(
+            state,
+            &birth_hex,
+            &birth_manifest,
+            new_base,
+            fallback_dev,
+        );
     }
-    prune_unreferenced_retired_inodes(state);
+    prune_unreferenced_retired_inodes(meta_dir, state);
     Ok(())
 }
 
@@ -2049,6 +2355,7 @@ fn record_retired_inodes_from_manifest(
     birth_hex: &str,
     birth_manifest: &Manifest,
     new_base: &Manifest,
+    fallback_dev: u64,
 ) {
     for (rel, old_meta) in &birth_manifest.entries {
         if !matches!(old_meta.kind, EntryKind::Regular { .. }) {
@@ -2060,17 +2367,22 @@ fn record_retired_inodes_from_manifest(
                 && (old_meta.dev == 0 || nm.dev == old_meta.dev)
         });
         if !still_live_same_inode {
+            let eff_dev = if old_meta.dev != 0 {
+                old_meta.dev
+            } else {
+                fallback_dev
+            };
             let already = state.retired_base_inodes.iter().any(|r| {
                 r.birth_merkle_root == birth_hex
                     && r.path == *rel
                     && r.ino == old_meta.ino
-                    && (r.dev == 0 || old_meta.dev == 0 || r.dev == old_meta.dev)
+                    && (r.dev == 0 || eff_dev == 0 || r.dev == eff_dev)
             });
             if !already {
                 state.retired_base_inodes.push(RetiredBaseInode {
                     birth_merkle_root: birth_hex.to_string(),
                     path: rel.clone(),
-                    dev: old_meta.dev,
+                    dev: eff_dev,
                     ino: old_meta.ino,
                     size: old_meta.size,
                     mtime_ns: old_meta.mtime_ns,
@@ -2081,7 +2393,7 @@ fn record_retired_inodes_from_manifest(
     }
 }
 
-fn prune_unreferenced_retired_inodes(state: &mut PoolState) {
+fn prune_unreferenced_retired_inodes(meta_dir: &Path, state: &mut PoolState) {
     let active_births: BTreeSet<&str> = state
         .forks
         .values()
@@ -2090,6 +2402,31 @@ fn prune_unreferenced_retired_inodes(state: &mut PoolState) {
     state
         .retired_base_inodes
         .retain(|r| active_births.contains(r.birth_merkle_root.as_str()));
+
+    let retired_dir = meta_dir.join("retired");
+    let Ok(retired_fd) = open_dir_root_nofollow(&retired_dir) else {
+        return;
+    };
+    let still_pinned: HashSet<OsString> = state
+        .retired_base_inodes
+        .iter()
+        .filter(|r| r.dev != 0)
+        .map(|r| retired_pin_name(r.dev, r.ino))
+        .collect();
+    let Ok(names) = read_dir_fd_entries(retired_fd.as_fd(), &retired_dir) else {
+        return;
+    };
+    let mut unlinked_any = false;
+    for name in names {
+        if !still_pinned.contains(&name)
+            && unlinkat_fd(retired_fd.as_fd(), &name, 0, &retired_dir).is_ok()
+        {
+            unlinked_any = true;
+        }
+    }
+    if unlinked_any {
+        let _ = sync_dir_fd(retired_fd.as_fd(), &retired_dir);
+    }
 }
 
 fn upgrade_v01_state(
@@ -2109,7 +2446,7 @@ fn upgrade_v01_state(
     if state.strategy == CowStrategy::HardlinkCow {
         record_retired_inodes_for_active_births(meta_dir, state, cur_base, cur_base)?;
     } else {
-        prune_unreferenced_retired_inodes(state);
+        prune_unreferenced_retired_inodes(meta_dir, state);
     }
     Ok(())
 }
