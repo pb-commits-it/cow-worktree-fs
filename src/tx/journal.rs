@@ -8,7 +8,8 @@ use crate::error::CowError;
 use crate::merkle::merge3::MergePlan;
 use crate::sys::{fchmod_dir_fd, sync_dir_fd};
 use crate::tx::stage::{
-    persist_journal, stage_transaction, FileOpRecord, JournalRecord, JournalState,
+    persist_journal, stage_transaction_with_source, FileOpRecord, JournalRecord, JournalState,
+    StageSource,
 };
 use crate::{ForkId, MergeConflict};
 use serde::{Deserialize, Serialize};
@@ -71,8 +72,26 @@ pub(crate) fn execute_atomic_plan(
     plan: &MergePlan,
     fault: FaultMode,
 ) -> Result<CommitOutcome, CowError> {
+    execute_atomic_plan_with_source(
+        root,
+        meta_dir,
+        tx_id,
+        plan,
+        StageSource::Forks(meta_dir),
+        fault,
+    )
+}
+
+pub(crate) fn execute_atomic_plan_with_source(
+    root: &Path,
+    meta_dir: &Path,
+    tx_id: &str,
+    plan: &MergePlan,
+    source: StageSource<'_>,
+    fault: FaultMode,
+) -> Result<CommitOutcome, CowError> {
     let tx_dir = meta_dir.join("tx").join(tx_id);
-    let mut record = stage_transaction(root, meta_dir, &tx_dir, tx_id, plan)?;
+    let mut record = stage_transaction_with_source(root, source, &tx_dir, tx_id, plan)?;
 
     record.state = JournalState::Applying;
     persist_journal(&tx_dir, &record)?;

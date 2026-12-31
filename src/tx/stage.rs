@@ -1,7 +1,8 @@
 use crate::confinement::{
     fstatat_beneath_fd, fstatat_nofollow_fd, open_dir_at_fd, open_dir_root_nofollow,
-    open_file_create_new_beneath_fd, open_fork_root_fd, open_regular_beneath_fd, renameat_fd,
-    symlinkat_fd, validate_relative_path, validate_symlink_target,
+    open_file_create_new_beneath_fd, open_file_read_at_fd, open_fork_root_fd,
+    open_regular_beneath_fd, renameat_fd, symlinkat_fd, validate_relative_path,
+    validate_symlink_target,
 };
 use crate::error::CowError;
 use crate::merkle::merge3::MergePlan;
@@ -57,11 +58,20 @@ pub(crate) struct JournalRecord {
     pub upsert_ops: Vec<FileOpRecord>,
 }
 
+/// Source from which `stage_transaction_with_source` reads regular-file payloads.
+#[derive(Clone, Copy)]
+pub(crate) enum StageSource<'a> {
+    /// Read from active fork trees beneath `<meta_dir>/forks/<source_fork>/<rel>`.
+    Forks(&'a Path),
+    /// Read content-addressed blobs from `blobs/<blake3-hex>` strictly beneath a verified bundle fd.
+    BundleFd(BorrowedFd<'a>),
+}
+
 /// Validates target paths, stages files with BLAKE3 verification + mode preservation + `fsync`,
 /// and records an invertible 5-phase `JournalRecord` (`version = 2`).
-pub(crate) fn stage_transaction(
+pub(crate) fn stage_transaction_with_source(
     root: &Path,
-    meta_dir: &Path,
+    source: StageSource<'_>,
     tx_dir: &Path,
     tx_id: &str,
     plan: &MergePlan,
@@ -168,6 +178,25 @@ pub(crate) fn stage_transaction(
     // Phase 5: upsert_ops (staged regular files & symlinks).
     // Any path in `pre_upsert_dir_removals` gets `had_original = false` explicitly because Phase 4
     // removes the old directory before Phase 5 places the replacement file or symlink.
+    let bundle_blobs_fd = match source {
+        StageSource::Forks(_) => None,
+        StageSource::BundleFd(bfd) => {
+            if plan
+                .upserts
+                .iter()
+                .any(|u| matches!(u.meta.kind, EntryKind::Regular { .. }))
+            {
+                Some(open_dir_at_fd(
+                    bfd,
+                    OsStr::new("blobs"),
+                    Path::new("blobs"),
+                )?)
+            } else {
+                None
+            }
+        }
+    };
+
     let mut upsert_ops = Vec::new();
     for upsert in &plan.upserts {
         validate_relative_path(&upsert.path)?;
@@ -175,7 +204,6 @@ pub(crate) fn stage_transaction(
         let idx = next_idx;
         next_idx += 1;
         let op_name = OsString::from(format!("op-{idx}"));
-        let fork_fd = open_fork_root_fd(meta_dir, upsert.source_fork.as_str())?;
         match &upsert.meta.kind {
             EntryKind::Regular { exec } => {
                 let target_mode = if upsert.meta.mode != 0 {
@@ -185,8 +213,23 @@ pub(crate) fn stage_transaction(
                 } else {
                     0o644
                 };
-                stage_regular_file_fd(
-                    fork_fd.as_fd(),
+                let mut src = match source {
+                    StageSource::Forks(meta_dir) => {
+                        let fork_fd = open_fork_root_fd(meta_dir, upsert.source_fork.as_str())?;
+                        open_regular_beneath_fd(fork_fd.as_fd(), &upsert.path)?
+                    }
+                    StageSource::BundleFd(_) => {
+                        let blobs_fd = bundle_blobs_fd.as_ref().ok_or_else(|| {
+                            CowError::CorruptedMetadata(
+                                "bundle missing blobs/ directory for regular upsert".to_string(),
+                            )
+                        })?;
+                        let blob_hex = crate::pool::hex_root(&upsert.meta.blake3);
+                        open_file_read_at_fd(blobs_fd.as_fd(), OsStr::new(&blob_hex), &upsert.path)?
+                    }
+                };
+                stage_regular_reader(
+                    &mut src,
                     &upsert.path,
                     stage_fd.as_fd(),
                     &op_name,
@@ -247,15 +290,14 @@ fn has_ancestor_in(rel: &Path, set: &BTreeSet<&Path>) -> bool {
         .any(|a| !a.as_os_str().is_empty() && set.contains(a))
 }
 
-fn stage_regular_file_fd(
-    fork_fd: BorrowedFd<'_>,
+fn stage_regular_reader<R: Read>(
+    src: &mut R,
     rel: &Path,
     stage_fd: BorrowedFd<'_>,
     stage_name: &OsStr,
     mode: u32,
     expected_blake3: [u8; 32],
 ) -> Result<(), CowError> {
-    let mut src = open_regular_beneath_fd(fork_fd, rel)?;
     let mut dst = open_file_create_new_beneath_fd(stage_fd, stage_name, mode, rel)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"file\0");

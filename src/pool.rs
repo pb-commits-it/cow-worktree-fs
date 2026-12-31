@@ -7,6 +7,7 @@ use crate::confinement::{
     verify_regular_beneath_fd, write_file_beneath,
 };
 use crate::error::{CowError, SpecialFilePolicy};
+use crate::export::{self, BundleReceipt, CanonicalDiffReport, SarifLog};
 use crate::merkle::manifest::{
     compute_merkle_root, hash_dir, hash_open_regular_file, ExternalHardlinkFinding, Manifest,
     ScanConfig, META_DIR_NAME,
@@ -1461,19 +1462,14 @@ impl WorkspacePool {
         let tx_id = format!("tx-{}-{}", std::process::id(), now_ns());
         let outcome = execute_atomic_plan(&self.root, &self.meta_dir, &tx_id, &plan, fault)?;
 
-        // If post-commit base sync fails (e.g. concurrent root edit changed bytes after commit),
-        // leave the Committed journal in `.cow-wt/tx/` so the next `open_or_init` rebuilds base.
-        sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, &plan, &mut base)?;
-        store_base_snapshot(&self.meta_dir, &base)?;
-        if self.strategy == CowStrategy::HardlinkCow {
-            record_retired_base_inodes(&mut state, &old_base_snapshot, &base);
-        }
-        let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
-        wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
-        self.advance_all_watermarks_locked(&lock, &mut state, post_ctime)?;
-        write_json_atomic(&state_path, &state)?;
-        // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
-        backend::remove_tree_safe(&outcome.tx_dir)?;
+        self.finish_committed_plan_locked(
+            &lock,
+            &mut state,
+            &old_base_snapshot,
+            &plan,
+            &mut base,
+            &outcome.tx_dir,
+        )?;
 
         Ok(MergeReceipt {
             tx_id,
@@ -1484,6 +1480,142 @@ impl WorkspacePool {
             dirs_deleted: outcome.dirs_deleted,
             new_merkle_root: base.merkle_root,
         })
+    }
+
+    /// Computes a deterministic, host-independent canonical JSON diff report for `fork` under `LOCK_SH`.
+    pub fn canonical_diff(
+        &self,
+        fork: &ForkId,
+        include_ephemera: bool,
+    ) -> Result<CanonicalDiffReport, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let state = self.read_state_locked(&lock)?;
+        let rec = state
+            .forks
+            .get(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let (diff, fork_manifest, _) =
+            self.diff_with_manifest_locked(&lock, fork, include_ephemera)?;
+        export::build_canonical_diff_report(
+            &birth_base.merkle_root,
+            &fork_manifest.merkle_root,
+            include_ephemera,
+            &diff,
+        )
+    }
+
+    /// Exports a fork's diff and quota status as a SARIF v2.1.0 log under `LOCK_SH`.
+    pub fn diff_sarif(&self, fork: &ForkId, include_ephemera: bool) -> Result<SarifLog, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let (diff, _) = self.diff_locked(&lock, fork, include_ephemera)?;
+        let usage = self.check_quota_locked(&lock, fork)?;
+        Ok(export::diff_to_sarif(&diff, Some(&usage)))
+    }
+
+    /// Exports a multi-workspace merge plan report as a SARIF v2.1.0 log under `LOCK_SH`.
+    pub fn plan_sarif(
+        &self,
+        forks: &[ForkId],
+        include_ephemera: bool,
+    ) -> Result<SarifLog, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let report =
+            crate::merkle::planner::plan_merge_locked(self, &lock, forks, include_ephemera)?;
+        Ok(export::plan_to_sarif(&report))
+    }
+
+    /// Exports a self-contained, tamper-evident patch bundle for `fork` into `out_dir` under `LOCK_SH`.
+    pub fn export_patch_bundle(
+        &self,
+        fork: &ForkId,
+        out_dir: &Path,
+        include_ephemera: bool,
+    ) -> Result<BundleReceipt, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        export::export_patch_bundle_locked(self, &lock, fork, out_dir, include_ephemera, None)
+    }
+
+    /// Exports a patch bundle with an additional keyed BLAKE3 MAC for origin authenticity.
+    pub fn export_patch_bundle_keyed(
+        &self,
+        fork: &ForkId,
+        out_dir: &Path,
+        include_ephemera: bool,
+        mac_key: &[u8; 32],
+    ) -> Result<BundleReceipt, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        export::export_patch_bundle_locked(
+            self,
+            &lock,
+            fork,
+            out_dir,
+            include_ephemera,
+            Some(mac_key),
+        )
+    }
+
+    /// Verifies ONCE via a held directory fd and atomically applies a patch bundle under `LOCK_EX`.
+    pub fn apply_patch_bundle(
+        &self,
+        bundle_dir: &Path,
+        expected_bundle_blake3: Option<&str>,
+        strict_base: bool,
+    ) -> Result<MergeReceipt, MergeError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        export::apply_patch_bundle_locked(
+            self,
+            &lock,
+            bundle_dir,
+            expected_bundle_blake3,
+            None,
+            strict_base,
+            FaultMode::None,
+        )
+    }
+
+    /// Verifies a patch bundle with a keyed BLAKE3 MAC and atomically applies it under `LOCK_EX`.
+    pub fn apply_patch_bundle_keyed(
+        &self,
+        bundle_dir: &Path,
+        mac_key: &[u8; 32],
+        expected_bundle_blake3: Option<&str>,
+        strict_base: bool,
+    ) -> Result<MergeReceipt, MergeError> {
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
+        export::apply_patch_bundle_locked(
+            self,
+            &lock,
+            bundle_dir,
+            expected_bundle_blake3,
+            Some(mac_key),
+            strict_base,
+            FaultMode::None,
+        )
+    }
+
+    pub(crate) fn finish_committed_plan_locked(
+        &self,
+        lock: &PoolLock,
+        state: &mut PoolState,
+        old_base_snapshot: &Manifest,
+        plan: &MergePlan,
+        base: &mut Manifest,
+        tx_dir: &Path,
+    ) -> Result<(), CowError> {
+        // If post-commit base sync fails (e.g. concurrent root edit changed bytes after commit),
+        // leave the Committed journal in `.cow-wt/tx/` so the next `open_or_init` rebuilds base.
+        sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, plan, base)?;
+        store_base_snapshot(&self.meta_dir, base)?;
+        if self.strategy == CowStrategy::HardlinkCow {
+            record_retired_base_inodes(state, old_base_snapshot, base);
+        }
+        let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
+        wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
+        self.advance_all_watermarks_locked(lock, state, post_ctime)?;
+        self.write_state_locked(lock, state)?;
+        // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
+        backend::remove_tree_safe(tx_dir)
     }
 }
 

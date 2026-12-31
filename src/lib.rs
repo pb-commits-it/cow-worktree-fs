@@ -7,6 +7,7 @@ pub mod bench;
 pub mod checkpoint;
 pub mod confinement;
 pub mod error;
+pub mod export;
 pub mod merkle;
 pub mod pool;
 pub mod quota;
@@ -20,6 +21,12 @@ pub use checkpoint::{
     MAX_CHECKPOINTS_PER_FORK,
 };
 pub use error::{CowError, SpecialFileKind, SpecialFilePolicy};
+pub use export::{
+    build_canonical_diff_report, canonical_git_mode, diff_to_sarif, encode_sarif_relative_uri,
+    plan_to_sarif, verify_patch_bundle, verify_patch_bundle_keyed, BundleLimits, BundleReceipt,
+    CanonicalDiffReport, CanonicalEntry, DiffOutputFormat, PatchBundleManifest, PatchOp, SarifLog,
+    VerifiedPatchBundle,
+};
 pub use merkle::{
     compute_plan_digest, ConflictDiagnostic, ConflictKind, DiffStats, ExternalHardlinkFinding,
     Manifest, MergePlan, MergeWave, MultiWorkspaceMergeReport, PlannedUpsert, WorkspaceDiff,

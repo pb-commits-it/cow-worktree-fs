@@ -1,9 +1,9 @@
-use clap::{error::ErrorKind, Args, Parser, Subcommand};
+use clap::{error::ErrorKind, Args, Parser, Subcommand, ValueEnum};
 use cow_worktree_fs::runner::{enable_cli_subreaper, reap_cli_subreaper_descendants};
 use cow_worktree_fs::{
-    parse_fork_selector, run_benchmark, run_parallel_exec, BenchConfig, CheckpointFaultMode,
-    CowError, ExecConfig, FaultMode, ForkId, MergeError, PoolConfig, WorkspacePool, WorkspaceQuota,
-    DEFAULT_EPHEMERA_GLOBS,
+    parse_fork_selector, run_benchmark, run_parallel_exec, verify_patch_bundle, BenchConfig,
+    BundleLimits, CheckpointFaultMode, CowError, ExecConfig, FaultMode, ForkId, MergeError,
+    PoolConfig, WorkspacePool, WorkspaceQuota, DEFAULT_EPHEMERA_GLOBS,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -23,6 +23,23 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliDiffFormat {
+    #[default]
+    Text,
+    Json,
+    CanonicalJson,
+    Sarif,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum CliPlanFormat {
+    #[default]
+    Text,
+    Json,
+    Sarif,
 }
 
 #[derive(Clone, Debug, Default, Args)]
@@ -104,11 +121,13 @@ enum Commands {
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Compute stat-cached BLAKE3 Merkle diff for a fork.
+    /// Compute stat-cached BLAKE3 Merkle diff for a fork (`text`, `json`, `canonical-json`, `sarif`).
     Diff {
         fork_id: String,
         #[arg(long)]
         include_ephemera: bool,
+        #[arg(long, value_enum)]
+        format: Option<CliDiffFormat>,
         #[arg(long)]
         json: bool,
     },
@@ -120,6 +139,8 @@ enum Commands {
         all: bool,
         #[arg(long)]
         include_ephemera: bool,
+        #[arg(long, value_enum)]
+        format: Option<CliPlanFormat>,
         #[arg(long)]
         json: bool,
     },
@@ -132,6 +153,21 @@ enum Commands {
     Quota {
         #[command(subcommand)]
         action: QuotaCommands,
+    },
+    /// Export a self-contained, tamper-evident patch bundle from a fork into an external directory.
+    Export {
+        fork_id: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        include_ephemera: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify or atomically apply a self-contained patch bundle.
+    Bundle {
+        #[command(subcommand)]
+        action: BundleCommands,
     },
     /// Atomically merge one or more forks using N-way 3-way conflict solving.
     Merge {
@@ -231,6 +267,28 @@ enum QuotaCommands {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum BundleCommands {
+    /// Verify a patch bundle's schema, bounds, blobs, and pinned BLAKE3 receipt.
+    Verify {
+        dir: PathBuf,
+        #[arg(long = "expect-blake3")]
+        expect_blake3: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify once via a held directory fd and atomically apply a patch bundle to the workspace.
+    Apply {
+        dir: PathBuf,
+        #[arg(long = "expect-blake3")]
+        expect_blake3: Option<String>,
+        #[arg(long = "strict-base")]
+        strict_base: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Serialize)]
 struct ForkSummary {
     id: String,
@@ -314,7 +372,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             let default_quota = quota.into_quota();
             let cfg = PoolConfig::default()
                 .with_ephemera_globs(globs.clone())
-                .with_default_quota(default_quota.clone());
+                .with_default_quota(default_quota);
             let pool = WorkspacePool::open_or_init(&cli.root, cfg)?;
             let manifest = pool.base_manifest()?;
             if json {
@@ -377,8 +435,6 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             json,
             cmd,
         } => {
-            // Enable Linux child subreaper strictly in the CLI `exec` process so escaped `setsid`
-            // descendants reparent here and are cleaned up before exit.
             enable_cli_subreaper();
             let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
             let fork_ids = parse_fork_selector(&forks)?;
@@ -421,33 +477,73 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
         Commands::Diff {
             fork_id,
             include_ephemera,
+            format,
             json,
         } => {
             let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
-            let diff = pool.diff_with_options(&ForkId(fork_id), include_ephemera)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&diff).unwrap());
-            } else {
-                println!(
-                    "added={} modified={} deleted={} violations={} (cache_hits={}/{})",
-                    diff.added.len(),
-                    diff.modified.len(),
-                    diff.deleted.len(),
-                    diff.violations.len(),
-                    diff.stats.cache_hits,
-                    diff.stats.files_scanned
-                );
+            let fid = ForkId(fork_id);
+            let effective_fmt = match (format, json) {
+                (Some(f), _) => f,
+                (None, true) => CliDiffFormat::Json,
+                (None, false) => CliDiffFormat::Text,
+            };
+            match effective_fmt {
+                CliDiffFormat::CanonicalJson => {
+                    let report = pool.canonical_diff(&fid, include_ephemera)?;
+                    println!("{}", report.to_canonical_json_string()?);
+                    Ok(if report.violations.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    })
+                }
+                CliDiffFormat::Sarif => {
+                    let sarif = pool.diff_sarif(&fid, include_ephemera)?;
+                    let has_error = sarif
+                        .runs
+                        .iter()
+                        .flat_map(|r| r.results.iter())
+                        .any(|res| res.level == "error");
+                    println!("{}", serde_json::to_string_pretty(&sarif).unwrap());
+                    Ok(if has_error {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+                CliDiffFormat::Json => {
+                    let diff = pool.diff_with_options(&fid, include_ephemera)?;
+                    println!("{}", serde_json::to_string_pretty(&diff).unwrap());
+                    Ok(if diff.violations.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    })
+                }
+                CliDiffFormat::Text => {
+                    let diff = pool.diff_with_options(&fid, include_ephemera)?;
+                    println!(
+                        "added={} modified={} deleted={} violations={} (cache_hits={}/{})",
+                        diff.added.len(),
+                        diff.modified.len(),
+                        diff.deleted.len(),
+                        diff.violations.len(),
+                        diff.stats.cache_hits,
+                        diff.stats.files_scanned
+                    );
+                    Ok(if diff.violations.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(2)
+                    })
+                }
             }
-            Ok(if diff.violations.is_empty() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            })
         }
         Commands::Plan {
             fork_ids,
             all,
             include_ephemera,
+            format,
             json,
         } => {
             let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
@@ -456,25 +552,52 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
             } else {
                 fork_ids.into_iter().map(ForkId).collect()
             };
-            let report = pool.plan_merge(&targets, include_ephemera)?;
-            let has_conflicts = !report.conflicts.is_empty() || !report.tainted_forks.is_empty();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                println!(
-                    "plan_blake3={} clean_subset={} waves={} conflicts={} tainted={}",
-                    report.report_blake3,
-                    report.clean_subset.len(),
-                    report.waves.len(),
-                    report.conflicts.len(),
-                    report.tainted_forks.len()
-                );
+            let effective_fmt = match (format, json) {
+                (Some(f), _) => f,
+                (None, true) => CliPlanFormat::Json,
+                (None, false) => CliPlanFormat::Text,
+            };
+            match effective_fmt {
+                CliPlanFormat::Sarif => {
+                    let sarif = pool.plan_sarif(&targets, include_ephemera)?;
+                    let has_conflicts = sarif.runs.iter().any(|r| !r.results.is_empty());
+                    println!("{}", serde_json::to_string_pretty(&sarif).unwrap());
+                    Ok(if has_conflicts {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+                CliPlanFormat::Json => {
+                    let report = pool.plan_merge(&targets, include_ephemera)?;
+                    let has_conflicts =
+                        !report.conflicts.is_empty() || !report.tainted_forks.is_empty();
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    Ok(if has_conflicts {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
+                CliPlanFormat::Text => {
+                    let report = pool.plan_merge(&targets, include_ephemera)?;
+                    let has_conflicts =
+                        !report.conflicts.is_empty() || !report.tainted_forks.is_empty();
+                    println!(
+                        "plan_blake3={} clean_subset={} waves={} conflicts={} tainted={}",
+                        report.report_blake3,
+                        report.clean_subset.len(),
+                        report.waves.len(),
+                        report.conflicts.len(),
+                        report.tainted_forks.len()
+                    );
+                    Ok(if has_conflicts {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    })
+                }
             }
-            Ok(if has_conflicts {
-                ExitCode::from(2)
-            } else {
-                ExitCode::SUCCESS
-            })
         }
         Commands::Checkpoint { action } => {
             let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
@@ -645,6 +768,92 @@ fn run(cli: Cli) -> Result<ExitCode, CliErr> {
                 }
             }
         }
+        Commands::Export {
+            fork_id,
+            out,
+            include_ephemera,
+            json,
+        } => {
+            let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+            let receipt = pool.export_patch_bundle(&ForkId(fork_id), &out, include_ephemera)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+            } else {
+                println!(
+                    "exported bundle to {} (ops={} blobs={} bundle_blake3={})",
+                    out.display(),
+                    receipt.op_count,
+                    receipt.blob_count,
+                    receipt.bundle_blake3
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Bundle { action } => match action {
+            BundleCommands::Verify {
+                dir,
+                expect_blake3,
+                json,
+            } => {
+                let verified = verify_patch_bundle(&dir, &BundleLimits::default())?;
+                if let Some(exp) = expect_blake3.as_deref() {
+                    if verified.receipt.bundle_blake3 != exp {
+                        return Err(format!(
+                            "bundle_blake3 mismatch: expected `{exp}`, observed `{}`",
+                            verified.receipt.bundle_blake3
+                        )
+                        .into());
+                    }
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&verified.receipt).unwrap()
+                    );
+                } else {
+                    println!(
+                        "verified bundle {} (ops={} blobs={} bundle_blake3={})",
+                        dir.display(),
+                        verified.receipt.op_count,
+                        verified.receipt.blob_count,
+                        verified.receipt.bundle_blake3
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            BundleCommands::Apply {
+                dir,
+                expect_blake3,
+                strict_base,
+                json,
+            } => {
+                let pool = WorkspacePool::open_or_init(&cli.root, PoolConfig::default())?;
+                match pool.apply_patch_bundle(&dir, expect_blake3.as_deref(), strict_base) {
+                    Ok(receipt) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+                        } else {
+                            println!(
+                                "applied bundle {}: upserted={} deleted={}",
+                                dir.display(),
+                                receipt.files_upserted,
+                                receipt.files_deleted
+                            );
+                        }
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(MergeError::Conflicts(conflicts)) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&conflicts).unwrap());
+                        } else {
+                            eprintln!("bundle apply aborted with {} conflict(s)", conflicts.len());
+                        }
+                        Ok(ExitCode::from(2))
+                    }
+                    Err(MergeError::Backend(e)) => Err(e.into()),
+                }
+            }
+        },
         Commands::Merge {
             fork_ids,
             dry_run,
