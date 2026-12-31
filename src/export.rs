@@ -1652,7 +1652,7 @@ pub(crate) fn export_patch_bundle_locked(
     }
     pool.enforce_quota_if_bounded_locked(lock, fork)?;
 
-    let birth_base = pool.load_birth_base_pub(&rec.birth_merkle_root)?;
+    let birth_base = pool.load_birth_base_for_record_pub(rec)?;
     let (diff, fork_manifest, ext_links) =
         pool.diff_with_manifest_locked(lock, fork, include_ephemera)?;
     if let Some(MergeConflict::HardlinkInPlaceViolation { path, base_ino }) = diff

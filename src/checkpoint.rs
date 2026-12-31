@@ -206,8 +206,8 @@ pub(crate) fn checkpoint_create_locked(
         )));
     }
 
-    let birth_base = pool.load_birth_base_pub(&rec.birth_merkle_root)?;
-    let retired_set = pool.retired_inodes_for_birth(&state, &rec.birth_merkle_root);
+    let birth_base = pool.load_birth_base_for_record_pub(&rec)?;
+    let retired_set = pool.retired_inodes_for_birth(&state, rec.birth_key());
     let fork_dir = pool.meta_dir().join("forks").join(fork.as_str());
     let fork_fd = open_fork_root_fd(pool.meta_dir(), fork.as_str())?;
     let ctime_ceiling = rec.effective_ctime_watermark_ns();
@@ -229,7 +229,7 @@ pub(crate) fn checkpoint_create_locked(
     if rec.strategy == CowStrategy::HardlinkCow {
         let violations = pool.verify_hardlink_integrity_with_state(
             &state,
-            &rec.birth_merkle_root,
+            rec.birth_key(),
             &birth_base,
             &scan.manifest,
             &scan.writable_regulars,
@@ -665,7 +665,7 @@ pub(crate) fn checkpoint_rollback_locked(
         .join("manifests")
         .join(manifest_file_name(target_cp.seq, &target_cp.label));
     let cp_manifest: Manifest = read_json(&manifest_path)?;
-    let birth_base = pool.load_birth_base_pub(&rec.birth_merkle_root)?;
+    let birth_base = pool.load_birth_base_for_record_pub(&rec)?;
 
     let forks_dir = pool.meta_dir().join("forks");
     let forks_fd = open_dir_root_nofollow(&forks_dir)?;
@@ -1528,6 +1528,8 @@ fn store_live_object_verified(
             || e.size != actual_meta.size
             || e.blake3 != actual_meta.blake3
             || (e.mode & 0o777) != actual_meta.mode
+            || e.ino != actual_meta.ino
+            || e.dev != actual_meta.dev
     });
     Ok(Some((obj_name, actual_meta, changed_from_scan)))
 }

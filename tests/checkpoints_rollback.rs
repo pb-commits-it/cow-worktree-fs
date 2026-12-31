@@ -1219,3 +1219,266 @@ fn retired_base_inodes_pinned_against_reuse_across_atomic_editor_saves() {
         );
     }
 }
+
+#[test]
+fn committed_recovery_preserves_retry_marker_across_repeated_pin_failures() {
+    let dir = TempDir::new().unwrap();
+    let x_root = dir.path().join("x.txt");
+    fs::write(&x_root, b"before\n").unwrap();
+    set_old_mtime(&x_root, 1_700_000_000);
+
+    let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+    let pool = WorkspacePool::open_or_init(dir.path(), cfg.clone()).unwrap();
+    let a0 = pool.fork("a-0").unwrap();
+    let a1 = pool.fork("a-1").unwrap();
+
+    let orig_meta = fs::symlink_metadata(a0.path().join("x.txt")).unwrap();
+    let orig_dev = orig_meta.dev();
+    let orig_ino = orig_meta.ino();
+
+    // Atomically replace a-1/x.txt with "after\n".
+    let tmp_a1 = a1.path().join(".x.txt.new");
+    fs::write(&tmp_a1, b"after\n").unwrap();
+    fs::rename(&tmp_a1, a1.path().join("x.txt")).unwrap();
+
+    // Inject a colliding directory at `.cow-wt/retired/<dev>-<ino>` (which `unlinkat(..., 0)`
+    // cannot remove and `linkat` rejects with `EEXIST`) so retirement pinning fails during BOTH
+    // the merge's post-commit base sync AND repeated recovery reopens.
+    let pin_path = dir
+        .path()
+        .join(".cow-wt/retired")
+        .join(format!("{orig_dev}-{orig_ino}"));
+    fs::create_dir(&pin_path).unwrap();
+
+    // 1. Merge commits root (`x.txt = after`), then fails during retirement pinning.
+    let merge_err = pool.merge_atomic(&[ForkId("a-1".into())]).unwrap_err();
+    assert!(
+        matches!(
+            merge_err,
+            cow_worktree_fs::MergeError::Backend(CowError::PostCommitBaseSyncFailed { .. })
+        ),
+        "expected PostCommitBaseSyncFailed when retirement pin fails, got {merge_err:?}"
+    );
+    assert_eq!(fs::read(&x_root).unwrap(), b"after\n");
+    assert_eq!(
+        fs::read(dir.path().join(".cow-wt/base/x.txt")).unwrap(),
+        b"before\n"
+    );
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/tx")).unwrap().count(),
+        1,
+        "Committed journal must remain in .cow-wt/tx/ after post-commit pin failure"
+    );
+
+    // 2. First recovery reopen ALSO fails while pinning; Committed marker MUST stay intact!
+    let reopen_err = WorkspacePool::open_or_init(dir.path(), cfg.clone()).unwrap_err();
+    assert!(
+        matches!(reopen_err, CowError::CorruptedMetadata(_)),
+        "expected recovery pin failure on colliding pin path, got {reopen_err:?}"
+    );
+    assert_eq!(fs::read(&x_root).unwrap(), b"after\n");
+    assert_eq!(
+        fs::read(dir.path().join(".cow-wt/base/x.txt")).unwrap(),
+        b"before\n"
+    );
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/tx")).unwrap().count(),
+        1,
+        "Committed retry marker MUST NOT be consumed when recovery pinning fails"
+    );
+
+    // 3. Second failed recovery via CLI `cow-wt init` MUST still keep the Committed marker intact!
+    let root_str = dir.path().to_str().unwrap();
+    let cli_fail = Command::new(cow_wt_bin())
+        .args(["--root", root_str, "init"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_fail.status.code(), Some(1));
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/tx")).unwrap().count(),
+        1,
+        "Committed retry marker MUST survive repeated recovery failures"
+    );
+
+    // 4. Remove the pin blocker and reopen fault-free: recovery pins old inode, rebuilds base,
+    //    clears the Committed marker, and serves `after\n` to newly created forks!
+    fs::remove_dir(&pin_path).unwrap();
+    let recovered = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/tx")).unwrap().count(),
+        0,
+        "Committed journal must be removed once pinning, base rebuild, and state persist succeed"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".cow-wt/base/x.txt")).unwrap(),
+        b"after\n"
+    );
+    let pinned_meta = fs::symlink_metadata(&pin_path).unwrap();
+    assert_eq!(pinned_meta.dev(), orig_dev);
+    assert_eq!(pinned_meta.ino(), orig_ino);
+
+    let fresh = recovered.fork("fresh-0").unwrap();
+    assert_eq!(
+        fs::read(fresh.path().join("x.txt")).unwrap(),
+        b"after\n",
+        "new fork after recovered commit MUST receive committed `after` contents, not stale `before`"
+    );
+
+    // Final discard drains `.cow-wt/retired/` to zero pins.
+    recovered
+        .discard_batch(&[
+            ForkId("a-0".into()),
+            ForkId("a-1".into()),
+            ForkId("fresh-0".into()),
+        ])
+        .unwrap();
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/retired"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn physical_birth_generations_survive_content_revert_a_b_a_c_with_concurrent_holders() {
+    let dir = TempDir::new().unwrap();
+    let x_root = dir.path().join("x.txt");
+    fs::write(&x_root, b"a\n").unwrap();
+    set_old_mtime(&x_root, 1_700_000_000);
+
+    let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+    let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+
+    // Generation 1 (`x = a`): keep `gen1-hold`, replace with `b` in `gen1-edit` and merge.
+    let gen1_hold = pool.fork("gen1-hold").unwrap();
+    let gen1_edit = pool.fork("gen1-edit").unwrap();
+    let gen1_meta = fs::symlink_metadata(gen1_hold.path().join("x.txt")).unwrap();
+    let (dev1, ino1) = (gen1_meta.dev(), gen1_meta.ino());
+
+    gen1_edit.write_cow("x.txt", b"b\n").unwrap();
+    pool.merge_atomic(&[ForkId("gen1-edit".into())]).unwrap();
+
+    let pin1 = dir
+        .path()
+        .join(".cow-wt/retired")
+        .join(format!("{dev1}-{ino1}"));
+    assert!(
+        pin1.is_file(),
+        "generation-1 inode must be pinned after a -> b"
+    );
+
+    // Generation 2 (`x = b`): fork `gen2-revert`, revert content back to `a`, and merge (`b -> a`).
+    let gen2_revert = pool.fork("gen2-revert").unwrap();
+    gen2_revert.write_cow("x.txt", b"a\n").unwrap();
+    pool.merge_atomic(&[ForkId("gen2-revert".into())]).unwrap();
+
+    // Generation 3 (`x = a` again, but distinct physical inode!): create 3 forks, leave 2 untouched,
+    // and merge `x = c` from the 3rd (`a -> c`) while `gen1-hold` STILL holds Generation 1.
+    let gen3_hold_0 = pool.fork("gen3-hold-0").unwrap();
+    let gen3_hold_1 = pool.fork("gen3-hold-1").unwrap();
+    let gen3_edit = pool.fork("gen3-edit").unwrap();
+
+    let gen3_meta = fs::symlink_metadata(gen3_hold_0.path().join("x.txt")).unwrap();
+    let (dev3, ino3) = (gen3_meta.dev(), gen3_meta.ino());
+    assert_eq!(
+        fs::symlink_metadata(gen3_hold_1.path().join("x.txt"))
+            .unwrap()
+            .ino(),
+        ino3
+    );
+    assert_ne!(
+        ino3, ino1,
+        "restored content `a` must occupy a distinct physical inode while generation-1 is pinned"
+    );
+
+    gen3_edit.write_cow("x.txt", b"c\n").unwrap();
+    pool.merge_atomic(&[ForkId("gen3-edit".into())]).unwrap();
+
+    // BOTH generation-1 and generation-3 physical inodes MUST be pinned in `.cow-wt/retired/`!
+    let pin3 = dir
+        .path()
+        .join(".cow-wt/retired")
+        .join(format!("{dev3}-{ino3}"));
+    assert!(pin1.is_file(), "generation-1 pin must remain alive");
+    assert!(
+        pin3.is_file(),
+        "generation-3 pin must be created even though its content Merkle root matched generation-1"
+    );
+    assert_eq!(
+        fs::symlink_metadata(gen3_hold_0.path().join("x.txt"))
+            .unwrap()
+            .nlink(),
+        3,
+        "untouched gen3 forks + retired pin must hold nlink == 3"
+    );
+
+    // Diff and checkpoint create on BOTH generations' untouched forks MUST succeed with 0 modifications
+    // and zero false external-hardlink rejections!
+    for label in ["gen1-hold", "gen3-hold-0", "gen3-hold-1"] {
+        let d = pool.diff(ForkId(label.into())).unwrap();
+        assert!(d.added.is_empty() && d.modified.is_empty() && d.deleted.is_empty());
+        assert!(d.violations.is_empty());
+    }
+    let cp_gen3 = pool
+        .checkpoint_create(&ForkId("gen3-hold-0".into()), "cp-gen3")
+        .unwrap();
+    assert_eq!(
+        cp_gen3.modified_from_base, 0,
+        "untouched gen3 fork checkpoint must report modified_from_base == 0"
+    );
+    let cp_gen1 = pool
+        .checkpoint_create(&ForkId("gen1-hold".into()), "cp-gen1")
+        .unwrap();
+    assert_eq!(
+        cp_gen1.modified_from_base, 0,
+        "untouched gen1 fork checkpoint must report modified_from_base == 0"
+    );
+
+    // Discard `gen3-hold-1` and `gen3-edit` so `gen3-hold-0` is the sole Gen-3 holder:
+    // pin3 must stay alive and a fresh checkpoint must still see 0 modified files.
+    pool.discard_batch(&[ForkId("gen3-hold-1".into()), ForkId("gen3-edit".into())])
+        .unwrap();
+    assert!(
+        pin3.is_file(),
+        "gen3 pin must persist while gen3-hold-0 lives"
+    );
+    let cp_solo = pool
+        .checkpoint_create(&ForkId("gen3-hold-0".into()), "cp-gen3-solo")
+        .unwrap();
+    assert_eq!(cp_solo.modified_from_base, 0);
+
+    // Discard all Generation-1 forks (`gen1-hold`, `gen1-edit`): pin1 MUST be pruned while
+    // pin3 MUST stay alive!
+    pool.discard_batch(&[ForkId("gen1-hold".into()), ForkId("gen1-edit".into())])
+        .unwrap();
+    assert!(
+        !pin1.exists(),
+        "generation-1 pin must be pruned once all generation-1 holders are discarded"
+    );
+    assert!(
+        pin3.is_file(),
+        "generation-3 pin must remain alive after generation-1 holders are pruned"
+    );
+
+    // Real stealth tamper on Generation-3's surviving hardlink MUST still fail closed!
+    stealth_tamper_in_place(&gen3_hold_0.path().join("x.txt"), b"Z\n");
+    assert!(matches!(
+        pool.discard(ForkId("gen2-revert".into())),
+        Err(CowError::HardlinkInPlaceViolation { .. })
+    ));
+
+    // Force-discarding all remaining forks drains `.cow-wt/retired/` cleanly to zero pins.
+    pool.discard_batch_with_options(
+        &[ForkId("gen2-revert".into()), ForkId("gen3-hold-0".into())],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_dir(dir.path().join(".cow-wt/retired"))
+            .unwrap()
+            .count(),
+        0,
+        ".cow-wt/retired/ must have zero leaked pins after final discard"
+    );
+}

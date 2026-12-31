@@ -251,7 +251,7 @@ pub(crate) fn plan_merge_locked(
             .forks
             .get(fid.as_str())
             .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
-        let birth_base = pool.load_birth_base_pub(&rec.birth_merkle_root)?;
+        let birth_base = pool.load_birth_base_for_record_pub(rec)?;
 
         let (diff, manifest, ext_links) =
             match pool.diff_with_manifest_locked(lock, fid, include_ephemera) {

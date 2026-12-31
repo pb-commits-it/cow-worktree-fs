@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Default ephemera globs excluded from diffs and merges unless `--include-ephemera` is passed.
@@ -148,10 +149,12 @@ fn default_format_version_1() -> u32 {
 }
 
 /// Base regular-file inode that was replaced or deleted in `.cow-wt/base/` while active forks
-/// or checkpoints still referenced its `birth_merkle_root`.
+/// or checkpoints still referenced its birth base generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RetiredBaseInode {
     pub birth_merkle_root: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub birth_snapshot_id: String,
     pub path: PathBuf,
     #[serde(default)]
     pub dev: u64,
@@ -159,6 +162,17 @@ pub(crate) struct RetiredBaseInode {
     pub size: u64,
     pub mtime_ns: i128,
     pub blake3: [u8; 32],
+}
+
+impl RetiredBaseInode {
+    /// Physical birth-generation key (falls back to `birth_merkle_root` for legacy state files).
+    pub(crate) fn birth_key(&self) -> &str {
+        if !self.birth_snapshot_id.is_empty() {
+            &self.birth_snapshot_id
+        } else {
+            &self.birth_merkle_root
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,6 +185,8 @@ pub(crate) struct ForkRecord {
     pub ctime_watermark_ns: i128,
     #[serde(default)]
     pub birth_merkle_root: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub birth_snapshot_id: String,
     #[serde(default)]
     pub quota_override: Option<WorkspaceQuota>,
 }
@@ -181,6 +197,15 @@ impl ForkRecord {
             self.ctime_watermark_ns
         } else {
             self.created_end_ctime_ns
+        }
+    }
+
+    /// Physical birth-generation key (falls back to `birth_merkle_root` for legacy state files).
+    pub(crate) fn birth_key(&self) -> &str {
+        if !self.birth_snapshot_id.is_empty() {
+            &self.birth_snapshot_id
+        } else {
+            &self.birth_merkle_root
         }
     }
 }
@@ -267,7 +292,7 @@ impl ForkHandle {
             return Ok(());
         }
 
-        let birth_base = load_birth_base_from(&self.meta_dir, &rec.birth_merkle_root)?;
+        let birth_base = load_birth_base_for_record(&self.meta_dir, rec)?;
         let usage = measure_fork_quota(
             &self.meta_dir,
             self.id.as_str(),
@@ -393,11 +418,13 @@ impl WorkspacePool {
                 let mut state: PoolState = read_json(&state_path)?;
                 let old_base: Manifest = read_json(&manifest_path)?;
                 let selected = cfg.force_strategy.unwrap_or(state.strategy);
-                let recovered_committed = recover_pending_transactions(&root, &meta_dir)?;
+                let committed_tx_dirs = recover_pending_transactions(&root, &meta_dir)?;
                 let mut state_dirty = false;
-                let cur_base = if recovered_committed {
-                    // Pin every live base inode referenced by any active fork's birth base BEFORE
-                    // rebuilding `.cow-wt/base/` so ext4 cannot recycle retired inode numbers.
+                let cur_base = if !committed_tx_dirs.is_empty() {
+                    // Pin every live base inode referenced by any active fork's physical birth
+                    // generation BEFORE rebuilding `.cow-wt/base/` so ext4 cannot recycle retired
+                    // inode numbers. Keep `committed_tx_dirs` intact until pinning, base rebuild,
+                    // `base_manifest.json`, AND `state.json` persistence ALL succeed.
                     if selected == CowStrategy::HardlinkCow && !state.forks.is_empty() {
                         pin_all_referenced_base_inodes(&meta_dir, &state, &old_base)?;
                     }
@@ -406,8 +433,8 @@ impl WorkspacePool {
                         record_retired_inodes_for_active_births(
                             &meta_dir, &mut state, &old_base, &rebuilt,
                         )?;
-                        state_dirty = true;
                     }
+                    state_dirty = true;
                     rebuilt
                 } else {
                     old_base
@@ -422,6 +449,15 @@ impl WorkspacePool {
                 }
                 if state_dirty {
                     write_json_atomic(&state_path, &state)?;
+                }
+                if !committed_tx_dirs.is_empty() {
+                    for tx_dir in &committed_tx_dirs {
+                        backend::remove_tree_safe(tx_dir)?;
+                    }
+                    let tx_root = meta_dir.join("tx");
+                    if let Ok(tx_root_fd) = open_dir_root_nofollow(&tx_root) {
+                        sync_dir_fd(tx_root_fd.as_fd(), &tx_root)?;
+                    }
                 }
                 (selected, state.ephemera_globs, state.default_quota)
             } else {
@@ -541,10 +577,10 @@ impl WorkspacePool {
             self.verify_hardlink_inodes_locked(&lock, &mut state, &cur_base)?;
         }
 
-        let birth_manifest = if self.strategy == CowStrategy::HardlinkCow {
+        let (birth_manifest, birth_snap_id) = if self.strategy == CowStrategy::HardlinkCow {
             let cur = self.base_manifest()?;
-            store_base_snapshot(&self.meta_dir, &cur)?;
-            cur
+            let snap_id = store_base_snapshot(&self.meta_dir, &cur)?;
+            (cur, snap_id)
         } else {
             let prev = self.base_manifest().ok();
             let scan_cfg = ScanConfig {
@@ -560,8 +596,8 @@ impl WorkspacePool {
                 skip_vanished_entries: false,
             };
             let live = Manifest::scan(&self.root, &scan_cfg)?.manifest;
-            store_base_snapshot(&self.meta_dir, &live)?;
-            live
+            let snap_id = store_base_snapshot(&self.meta_dir, &live)?;
+            (live, snap_id)
         };
         let birth_hex = hex_root(&birth_manifest.merkle_root);
 
@@ -616,6 +652,7 @@ impl WorkspacePool {
                     created_end_ctime_ns: end_ctime_ns,
                     ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
+                    birth_snapshot_id: birth_snap_id.clone(),
                     quota_override: None,
                 },
             );
@@ -632,7 +669,7 @@ impl WorkspacePool {
         let mut state: PoolState = read_json(&state_path)?;
         let base = self.base_manifest()?;
         let birth_hex = hex_root(&base.merkle_root);
-        store_base_snapshot(&self.meta_dir, &base)?;
+        let birth_snap_id = store_base_snapshot(&self.meta_dir, &base)?;
         let now = now_ns();
         let end_ctime_ns = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
         wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), end_ctime_ns)?;
@@ -646,6 +683,7 @@ impl WorkspacePool {
                     created_end_ctime_ns: end_ctime_ns,
                     ctime_watermark_ns: end_ctime_ns,
                     birth_merkle_root: birth_hex.clone(),
+                    birth_snapshot_id: birth_snap_id.clone(),
                     quota_override: None,
                 },
             );
@@ -702,12 +740,12 @@ impl WorkspacePool {
     pub(crate) fn retired_inodes_for_birth(
         &self,
         state: &PoolState,
-        birth_hex: &str,
+        birth_key: &str,
     ) -> BTreeSet<(u64, u64)> {
         state
             .retired_base_inodes
             .iter()
-            .filter(|r| r.birth_merkle_root == birth_hex)
+            .filter(|r| r.birth_key() == birth_key)
             .map(|r| (r.dev, r.ino))
             .collect()
     }
@@ -734,8 +772,8 @@ impl WorkspacePool {
             .forks
             .get(fork.as_str())
             .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
-        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
-        let retired_set = self.retired_inodes_for_birth(&state, &rec.birth_merkle_root);
+        let birth_base = self.load_birth_base_for_record(rec)?;
+        let retired_set = self.retired_inodes_for_birth(&state, rec.birth_key());
         let fork_dir = self.meta_dir.join("forks").join(fork.as_str());
         let fork_fd = open_fork_root_fd(&self.meta_dir, fork.as_str())?;
         // Per-fork watermark ceiling (never the legacy pool-global watermark).
@@ -756,7 +794,7 @@ impl WorkspacePool {
         let violations = if rec.strategy == CowStrategy::HardlinkCow {
             self.verify_hardlink_integrity_with_state(
                 &state,
-                &rec.birth_merkle_root,
+                rec.birth_key(),
                 &birth_base,
                 &scan.manifest,
                 &scan.writable_regulars,
@@ -784,8 +822,11 @@ impl WorkspacePool {
         self.enforce_external_hardlinks(findings, include_ephemera)
     }
 
-    pub(crate) fn load_birth_base_pub(&self, birth_hex: &str) -> Result<Manifest, CowError> {
-        self.load_birth_base(birth_hex)
+    pub(crate) fn load_birth_base_for_record_pub(
+        &self,
+        rec: &ForkRecord,
+    ) -> Result<Manifest, CowError> {
+        self.load_birth_base_for_record(rec)
     }
 
     fn enforce_external_hardlinks(
@@ -821,8 +862,8 @@ impl WorkspacePool {
         Ok(())
     }
 
-    fn load_birth_base(&self, birth_hex: &str) -> Result<Manifest, CowError> {
-        load_birth_base_from(&self.meta_dir, birth_hex)
+    fn load_birth_base_for_record(&self, rec: &ForkRecord) -> Result<Manifest, CowError> {
+        load_birth_base_for_record(&self.meta_dir, rec)
     }
 
     /// Read-only verification of all live `.cow-wt/base/` inodes AND every retired base inode
@@ -897,7 +938,7 @@ impl WorkspacePool {
         let mut by_birth: BTreeMap<String, i128> = BTreeMap::new();
         for rec in state.forks.values() {
             let entry = by_birth
-                .entry(rec.birth_merkle_root.clone())
+                .entry(rec.birth_key().to_string())
                 .or_insert(base_wm);
             *entry = (*entry).min(rec.effective_ctime_watermark_ns());
             if let Some(stack) = checkpoint::load_stack_if_exists(&self.meta_dir, rec.id.as_str())?
@@ -930,7 +971,7 @@ impl WorkspacePool {
                             return Ok(());
                         }
                         let watermark = birth_watermarks
-                            .get(&ret.birth_merkle_root)
+                            .get(ret.birth_key())
                             .copied()
                             .unwrap_or_else(|| state.effective_base_ctime_watermark_ns());
                         let writable = stat.is_writable();
@@ -962,7 +1003,7 @@ impl WorkspacePool {
         ret: &RetiredBaseInode,
     ) -> Result<(), CowError> {
         for rec in state.forks.values() {
-            if rec.birth_merkle_root != ret.birth_merkle_root {
+            if rec.birth_key() != ret.birth_key() {
                 continue;
             }
             // Check live fork tree.
@@ -1031,7 +1072,7 @@ impl WorkspacePool {
     pub(crate) fn verify_hardlink_integrity_with_state(
         &self,
         state: &PoolState,
-        birth_hex: &str,
+        birth_key: &str,
         base: &Manifest,
         fork: &Manifest,
         writable_regulars: &BTreeSet<PathBuf>,
@@ -1055,7 +1096,9 @@ impl WorkspacePool {
                 continue;
             }
             if let Some(fork_meta) = fork.entries.get(rel) {
-                if fork_meta.ino == base_meta.ino {
+                if fork_meta.ino == base_meta.ino
+                    && (base_meta.dev == 0 || fork_meta.dev == base_meta.dev)
+                {
                     let writable = writable_regulars.contains(rel);
                     if fork_meta.blake3 != base_meta.blake3 || writable {
                         flagged.insert(rel.clone());
@@ -1073,7 +1116,7 @@ impl WorkspacePool {
             let mut checked_live_base = false;
             if let Ok(mut file) = open_regular_beneath_fd(base_fd.as_fd(), rel) {
                 let stat = fstat_fd(file.as_fd(), rel)?;
-                if stat.ino == base_meta.ino {
+                if stat.ino == base_meta.ino && (base_meta.dev == 0 || stat.dev == base_meta.dev) {
                     checked_live_base = true;
                     let writable = stat.is_writable();
                     let suspicious = writable
@@ -1098,7 +1141,10 @@ impl WorkspacePool {
                 // `.cow-wt/retired/` link (or legacy holder fallback) so unlinking in the
                 // tampering fork cannot hide an in-place mutation.
                 if let Some(ret) = state.retired_base_inodes.iter().find(|r| {
-                    r.birth_merkle_root == birth_hex && r.path == *rel && r.ino == base_meta.ino
+                    r.birth_key() == birth_key
+                        && r.path == *rel
+                        && r.ino == base_meta.ino
+                        && (r.dev == 0 || base_meta.dev == 0 || r.dev == base_meta.dev)
                 }) {
                     if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
                         .verify_retired_inode(
@@ -1297,7 +1343,7 @@ impl WorkspacePool {
             .quota_override
             .clone()
             .unwrap_or_else(|| state.default_quota.clone());
-        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let birth_base = self.load_birth_base_for_record(rec)?;
         Ok(UnlockedQuotaContext {
             birth_base,
             fork_watermark_ns: rec.effective_ctime_watermark_ns(),
@@ -1371,7 +1417,7 @@ impl WorkspacePool {
             .get(fork.as_str())
             .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
         let quota = rec.quota_override.as_ref().unwrap_or(&state.default_quota);
-        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let birth_base = self.load_birth_base_for_record(rec)?;
         measure_fork_quota(
             &self.meta_dir,
             fork.as_str(),
@@ -1419,7 +1465,7 @@ impl WorkspacePool {
         if quota.is_unbounded() {
             return Ok(None);
         }
-        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let birth_base = self.load_birth_base_for_record(rec)?;
         let usage = measure_fork_quota(
             &self.meta_dir,
             fork.as_str(),
@@ -1513,7 +1559,7 @@ impl WorkspacePool {
                 .get(fid.as_str())
                 .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
             self.enforce_quota_if_bounded_locked(lock, fid)?;
-            let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+            let birth_base = self.load_birth_base_for_record(rec)?;
             let (diff, manifest, ext_links) =
                 self.diff_with_manifest_locked(lock, fid, include_ephemera)?;
             self.enforce_external_hardlinks(&ext_links, include_ephemera)?;
@@ -1647,7 +1693,7 @@ impl WorkspacePool {
             .forks
             .get(fork.as_str())
             .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
-        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let birth_base = self.load_birth_base_for_record(rec)?;
         let (diff, fork_manifest, _) =
             self.diff_with_manifest_locked(&lock, fork, include_ephemera)?;
         export::build_canonical_diff_report(
@@ -1781,7 +1827,12 @@ impl WorkspacePool {
             self.advance_all_watermarks_locked(lock, state, post_ctime)?;
             self.write_state_locked(lock, state)?;
             // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
-            backend::remove_tree_safe(tx_dir)
+            backend::remove_tree_safe(tx_dir)?;
+            let tx_root = self.meta_dir.join("tx");
+            if let Ok(tx_root_fd) = open_dir_root_nofollow(&tx_root) {
+                sync_dir_fd(tx_root_fd.as_fd(), &tx_root)?;
+            }
+            Ok(())
         })();
         res.map_err(|err| map_post_commit_error(&self.meta_dir, err))
     }
@@ -2053,14 +2104,84 @@ fn rebuild_base_and_manifest(
     Ok(scan.manifest)
 }
 
-fn load_birth_base_from(meta_dir: &Path, birth_hex: &str) -> Result<Manifest, CowError> {
-    if !birth_hex.is_empty() {
-        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
+fn validate_birth_snapshot_key(key: &str) -> Result<(), CowError> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(CowError::CorruptedMetadata(format!(
+            "invalid birth snapshot key `{key}`"
+        )));
+    }
+    Ok(())
+}
+
+fn load_birth_base_for_record(meta_dir: &Path, rec: &ForkRecord) -> Result<Manifest, CowError> {
+    load_birth_base_from(meta_dir, &rec.birth_snapshot_id, &rec.birth_merkle_root)
+}
+
+fn load_birth_base_from(
+    meta_dir: &Path,
+    birth_snapshot_id: &str,
+    birth_merkle_root: &str,
+) -> Result<Manifest, CowError> {
+    if !birth_snapshot_id.is_empty() {
+        validate_birth_snapshot_key(birth_snapshot_id)?;
+        let p = meta_dir
+            .join("bases")
+            .join(format!("{birth_snapshot_id}.json"));
+        if p.is_file() {
+            return read_json(&p);
+        }
+        return Err(CowError::CorruptedMetadata(format!(
+            "missing physical birth base snapshot `{}`",
+            p.display()
+        )));
+    }
+    if !birth_merkle_root.is_empty() {
+        validate_birth_snapshot_key(birth_merkle_root)?;
+        let p = meta_dir
+            .join("bases")
+            .join(format!("{birth_merkle_root}.json"));
         if p.is_file() {
             return read_json(&p);
         }
     }
     read_json(&meta_dir.join("base_manifest.json"))
+}
+
+pub(crate) fn compute_physical_snapshot_id(manifest: &Manifest) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cow-wt-phys-base-v1\0");
+    h.update(&manifest.merkle_root);
+    for (rel, meta) in &manifest.entries {
+        let rel_bytes = rel.as_os_str().as_bytes();
+        h.update(&(rel_bytes.len() as u64).to_le_bytes());
+        h.update(rel_bytes);
+        match &meta.kind {
+            EntryKind::Regular { exec } => {
+                h.update(&[1u8, u8::from(*exec)]);
+            }
+            EntryKind::Symlink { target } => {
+                h.update(&[2u8]);
+                h.update(&(target.len() as u64).to_le_bytes());
+                h.update(target.as_slice());
+            }
+            EntryKind::Dir => {
+                h.update(&[3u8]);
+            }
+        }
+        h.update(&meta.dev.to_le_bytes());
+        h.update(&meta.ino.to_le_bytes());
+        h.update(&meta.size.to_le_bytes());
+        h.update(&meta.mtime_ns.to_le_bytes());
+        h.update(&meta.ctime_ns.to_le_bytes());
+        h.update(&meta.mode.to_le_bytes());
+        h.update(&meta.blake3);
+    }
+    format!("p-{}", hex_root(h.finalize().as_bytes()))
 }
 
 pub(crate) fn hex_root(root: &[u8; 32]) -> String {
@@ -2125,29 +2246,65 @@ struct ActiveBirthInodes {
     paths: BTreeSet<PathBuf>,
 }
 
+fn load_active_birth_manifest(
+    meta_dir: &Path,
+    birth_key: &str,
+    snap_id: &str,
+    merkle_root: &str,
+    old_base: &Manifest,
+    old_base_phys_id: &str,
+    old_base_merkle_hex: &str,
+) -> Result<Option<Manifest>, CowError> {
+    validate_birth_snapshot_key(birth_key)?;
+    let p = meta_dir.join("bases").join(format!("{birth_key}.json"));
+    if p.is_file() {
+        return read_json(&p).map(Some);
+    }
+    if (!snap_id.is_empty() && snap_id == old_base_phys_id)
+        || (snap_id.is_empty() && merkle_root == old_base_merkle_hex)
+    {
+        return Ok(Some(old_base.clone()));
+    }
+    if !snap_id.is_empty() {
+        return Err(CowError::CorruptedMetadata(format!(
+            "missing physical birth base snapshot `{}`",
+            p.display()
+        )));
+    }
+    Ok(None)
+}
+
 fn collect_active_birth_inodes(
     meta_dir: &Path,
     state: &PoolState,
     old_base: &Manifest,
 ) -> Result<ActiveBirthInodes, CowError> {
-    let active_births: BTreeSet<&str> = state
-        .forks
-        .values()
-        .filter(|f| !f.birth_merkle_root.is_empty())
-        .map(|f| f.birth_merkle_root.as_str())
-        .collect();
+    let mut active_births: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+    for f in state.forks.values() {
+        let key = f.birth_key();
+        if !key.is_empty() {
+            active_births
+                .entry(key.to_string())
+                .or_insert((f.birth_snapshot_id.as_str(), f.birth_merkle_root.as_str()));
+        }
+    }
     let mut dev_inos: HashSet<(u64, u64)> = HashSet::new();
     let mut legacy_inos: HashSet<u64> = HashSet::new();
     let mut paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let old_base_hex = hex_root(&old_base.merkle_root);
+    let old_base_phys_id = compute_physical_snapshot_id(old_base);
+    let old_base_merkle_hex = hex_root(&old_base.merkle_root);
 
-    for birth_hex in active_births {
-        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
-        let birth_manifest = if p.is_file() {
-            read_json(&p)?
-        } else if birth_hex == old_base_hex {
-            old_base.clone()
-        } else {
+    for (birth_key, (snap_id, merkle_root)) in active_births {
+        let Some(birth_manifest) = load_active_birth_manifest(
+            meta_dir,
+            &birth_key,
+            snap_id,
+            merkle_root,
+            old_base,
+            &old_base_phys_id,
+            &old_base_merkle_hex,
+        )?
+        else {
             continue;
         };
         for (rel, meta) in &birth_manifest.entries {
@@ -2313,12 +2470,15 @@ fn record_retired_inodes_for_active_births(
     old_base: &Manifest,
     new_base: &Manifest,
 ) -> Result<(), CowError> {
-    let active_births: BTreeSet<String> = state
-        .forks
-        .values()
-        .filter(|f| !f.birth_merkle_root.is_empty())
-        .map(|f| f.birth_merkle_root.clone())
-        .collect();
+    let mut active_births: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for f in state.forks.values() {
+        let key = f.birth_key();
+        if !key.is_empty() {
+            active_births
+                .entry(key.to_string())
+                .or_insert_with(|| (f.birth_snapshot_id.clone(), f.birth_merkle_root.clone()));
+        }
+    }
     if active_births.is_empty() {
         prune_unreferenced_retired_inodes(meta_dir, state);
         return Ok(());
@@ -2328,19 +2488,26 @@ fn record_retired_inodes_for_active_births(
         .and_then(|fd| fstat_fd(fd.as_fd(), &base_dir))
         .map(|s| s.dev)
         .unwrap_or(0);
-    let old_base_hex = hex_root(&old_base.merkle_root);
-    for birth_hex in active_births {
-        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
-        let birth_manifest = if p.is_file() {
-            read_json(&p)?
-        } else if birth_hex == old_base_hex {
-            old_base.clone()
-        } else {
+    let old_base_phys_id = compute_physical_snapshot_id(old_base);
+    let old_base_merkle_hex = hex_root(&old_base.merkle_root);
+    for (birth_key, (snap_id, merkle_root)) in active_births {
+        let Some(birth_manifest) = load_active_birth_manifest(
+            meta_dir,
+            &birth_key,
+            &snap_id,
+            &merkle_root,
+            old_base,
+            &old_base_phys_id,
+            &old_base_merkle_hex,
+        )?
+        else {
             continue;
         };
         record_retired_inodes_from_manifest(
             state,
-            &birth_hex,
+            &birth_key,
+            &snap_id,
+            &merkle_root,
             &birth_manifest,
             new_base,
             fallback_dev,
@@ -2352,7 +2519,9 @@ fn record_retired_inodes_for_active_births(
 
 fn record_retired_inodes_from_manifest(
     state: &mut PoolState,
-    birth_hex: &str,
+    birth_key: &str,
+    birth_snapshot_id: &str,
+    birth_merkle_root: &str,
     birth_manifest: &Manifest,
     new_base: &Manifest,
     fallback_dev: u64,
@@ -2373,14 +2542,15 @@ fn record_retired_inodes_from_manifest(
                 fallback_dev
             };
             let already = state.retired_base_inodes.iter().any(|r| {
-                r.birth_merkle_root == birth_hex
+                r.birth_key() == birth_key
                     && r.path == *rel
                     && r.ino == old_meta.ino
                     && (r.dev == 0 || eff_dev == 0 || r.dev == eff_dev)
             });
             if !already {
                 state.retired_base_inodes.push(RetiredBaseInode {
-                    birth_merkle_root: birth_hex.to_string(),
+                    birth_merkle_root: birth_merkle_root.to_string(),
+                    birth_snapshot_id: birth_snapshot_id.to_string(),
                     path: rel.clone(),
                     dev: eff_dev,
                     ino: old_meta.ino,
@@ -2397,11 +2567,12 @@ fn prune_unreferenced_retired_inodes(meta_dir: &Path, state: &mut PoolState) {
     let active_births: BTreeSet<&str> = state
         .forks
         .values()
-        .map(|f| f.birth_merkle_root.as_str())
+        .map(ForkRecord::birth_key)
+        .filter(|k| !k.is_empty())
         .collect();
     state
         .retired_base_inodes
-        .retain(|r| active_births.contains(r.birth_merkle_root.as_str()));
+        .retain(|r| active_births.contains(r.birth_key()));
 
     let retired_dir = meta_dir.join("retired");
     let Ok(retired_fd) = open_dir_root_nofollow(&retired_dir) else {
@@ -2451,14 +2622,15 @@ fn upgrade_v01_state(
     Ok(())
 }
 
-fn store_base_snapshot(meta_dir: &Path, manifest: &Manifest) -> Result<(), CowError> {
+fn store_base_snapshot(meta_dir: &Path, manifest: &Manifest) -> Result<String, CowError> {
     let bases_dir = meta_dir.join("bases");
     create_dir_0700(&bases_dir)?;
-    let path = bases_dir.join(format!("{}.json", hex_root(&manifest.merkle_root)));
+    let snap_id = compute_physical_snapshot_id(manifest);
+    let path = bases_dir.join(format!("{snap_id}.json"));
     if !path.is_file() {
         write_json_atomic(&path, manifest)?;
     }
-    Ok(())
+    Ok(snap_id)
 }
 
 pub(crate) fn validate_fork_label(label: &str) -> Result<(), CowError> {

@@ -385,20 +385,25 @@ fn restore_file_op_fd(
 
 /// Recovers any incomplete transactions found under `.cow-wt/tx/` on pool open:
 /// 1. Checkpoint rollback journals (`rollback.json`) are recovered FIRST (before merge journals).
-/// 2. Merge journals (`journal.json`) are recovered with full path validation.
+/// 2. Merge journals (`journal.json`) are recovered with full path validation (`Prepared` removed,
+///    `Applying` rolled back and removed, and `Committed` returned WITHOUT deleting so the caller
+///    retains the durable retry marker until base pinning, rebuild, and state persistence succeed).
 /// 3. Orphan `.tmp-*` and unreferenced checkpoint snaps/manifests/objects are garbage-collected
 ///    fail-closed (aborting if `stack.json` or any referenced manifest is corrupt).
-pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Result<bool, CowError> {
+pub(crate) fn recover_pending_transactions(
+    root: &Path,
+    meta_dir: &Path,
+) -> Result<Vec<PathBuf>, CowError> {
     let tx_root = meta_dir.join("tx");
     let tx_root_fd = match open_dir_root_nofollow(&tx_root) {
         Ok(fd) => fd,
         Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             crate::checkpoint::gc_all_checkpoint_orphans(meta_dir)?;
-            return Ok(false);
+            return Ok(Vec::new());
         }
         Err(e) => return Err(e),
     };
-    let mut recovered_committed = false;
+    let mut committed_tx_dirs: Vec<PathBuf> = Vec::new();
     let names = read_dir_fd_entries(tx_root_fd.as_fd(), &tx_root)?;
 
     // Pass 1: Recover checkpoint rollback journals (`rollback.json`) BEFORE merge journals.
@@ -494,15 +499,17 @@ pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Resu
                 backend::remove_tree_safe(&tx_dir)?;
             }
             JournalState::Committed => {
-                recovered_committed = true;
-                backend::remove_tree_safe(&tx_dir)?;
+                // Keep `tx_dir` on disk as a durable retry marker until the caller finishes
+                // pinning retired base inodes, rebuilding `.cow-wt/base/`, and persisting both
+                // `base_manifest.json` and `state.json`.
+                committed_tx_dirs.push(tx_dir);
             }
         }
     }
 
     // Pass 3: Fail-closed GC of orphan `.tmp-*` dirs and unreferenced checkpoint artifacts.
     crate::checkpoint::gc_all_checkpoint_orphans(meta_dir)?;
-    Ok(recovered_committed)
+    Ok(committed_tx_dirs)
 }
 
 fn validate_record_paths(record: &JournalRecord) -> Result<(), CowError> {
