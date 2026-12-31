@@ -267,13 +267,15 @@ fn run_single_fork(
         .stderr(Stdio::piped())
         .process_group(0);
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| CowError::io(handle.path(), e))?;
-    let pgid = child.id() as libc::pid_t;
-    {
-        active_direct_pids.lock().unwrap().insert(pgid);
-    }
+    let (mut child, pgid) = {
+        let mut guard = active_direct_pids.lock().unwrap();
+        let child = command
+            .spawn()
+            .map_err(|e| CowError::io(handle.path(), e))?;
+        let pgid = child.id() as libc::pid_t;
+        guard.insert(pgid);
+        (child, pgid)
+    };
 
     let max_bytes = cfg.max_output_bytes;
     let timeout = cfg.timeout_secs.map(Duration::from_secs);
@@ -420,7 +422,11 @@ fn wait_monitor_and_reap(
             }
             Ok(false) => {}
             Err(e) => {
-                let _ = killpg_then_reap(child, pgid);
+                // Never signal `pgid` after `ECHILD`: the direct child is already gone/reaped,
+                // so `pgid` is no longer pinned and could have been recycled.
+                if e.raw_os_error() != Some(libc::ECHILD) {
+                    let _ = killpg_then_reap(child, pgid);
+                }
                 return Err(CowError::io(handle.path(), e));
             }
         }

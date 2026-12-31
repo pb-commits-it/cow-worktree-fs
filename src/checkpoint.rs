@@ -6,20 +6,22 @@ use crate::confinement::{
     renameat_fd, symlinkat_fd, unlinkat_fd, validate_symlink_target,
 };
 use crate::error::CowError;
-use crate::merkle::manifest::{hash_open_regular_file, Manifest, ScanConfig};
+use crate::merkle::manifest::{compute_merkle_root, hash_open_regular_file, Manifest, ScanConfig};
 use crate::pool::{hex_root, read_json, validate_fork_label, write_json_atomic};
 use crate::sys::{
     create_dir_0700, fchmod_dir_fd, now_ns, probe_fs_ctime_ns, renameat2_exchange, set_fd_mtime_ns,
     sync_dir_fd, wait_past_fs_tick, ExchangeResult, ForkLease, PoolLock,
 };
-use crate::{CowStrategy, EntryKind, ForkId, WorkspacePool};
-use rayon::prelude::*;
+use crate::{CowStrategy, EntryKind, EntryMeta, ForkId, WorkspacePool};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OBJ_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum stackable checkpoints retained per fork.
 pub const MAX_CHECKPOINTS_PER_FORK: usize = 64;
@@ -185,7 +187,7 @@ pub(crate) fn checkpoint_create_locked(
         pool.verify_hardlink_inodes_locked(lock, &mut state, &cur_base)?;
     }
     // Fail closed if fork is already over quota before creating a checkpoint (never re-acquires PoolLock).
-    pool.enforce_quota_locked(lock, fork)?;
+    pool.enforce_quota_if_bounded_locked(lock, fork)?;
 
     let mut stack = load_stack_if_exists(pool.meta_dir(), fork.as_str())?.unwrap_or_default();
     if stack.next_seq == 0 {
@@ -220,6 +222,7 @@ pub(crate) fn checkpoint_create_locked(
         special_file_policy: pool.config().special_file_policy,
         enforce_same_mount: !pool.config().allow_submounts_in_forks,
         extra_known_base_inodes: Some(&retired_set),
+        skip_vanished_entries: true,
     };
     let scan = Manifest::scan_fd(fork_fd.as_fd(), &fork_dir, &scan_cfg)?;
 
@@ -263,6 +266,7 @@ pub(crate) fn checkpoint_create_locked(
     let tmp_snap_path = snaps_dir.join(&tmp_name);
     create_dir_0700(&tmp_snap_path)?;
 
+    let mut final_manifest = scan.manifest;
     let mut newly_created_objects: Vec<OsString> = Vec::new();
     let build_res = (|| -> Result<(usize, u64, usize), CowError> {
         let mut file_count = 0usize;
@@ -270,11 +274,12 @@ pub(crate) fn checkpoint_create_locked(
         let mut modified_from_base = 0usize;
 
         if rec.strategy == CowStrategy::HardlinkCow {
+            let base_fd = open_dir_root_nofollow(&pool.meta_dir().join("base"))?;
             let tmp_snap_fd = open_dir_at_fd(snaps_fd.as_fd(), &tmp_name, &tmp_snap_path)?;
+            let mut updated_entries: Vec<(PathBuf, Option<EntryMeta>)> = Vec::new();
 
             // Create directories first (shallowest-first).
-            let mut dirs: Vec<&PathBuf> = scan
-                .manifest
+            let mut dirs: Vec<&PathBuf> = final_manifest
                 .entries
                 .iter()
                 .filter_map(|(p, m)| matches!(m.kind, EntryKind::Dir).then_some(p))
@@ -285,13 +290,12 @@ pub(crate) fn checkpoint_create_locked(
             }
 
             // Populate regular files and symlinks.
-            for (rel, entry) in &scan.manifest.entries {
+            for (rel, entry) in &final_manifest.entries {
                 match &entry.kind {
                     EntryKind::Dir => {}
                     EntryKind::Regular { .. } => {
-                        file_count += 1;
-                        total_bytes = total_bytes.saturating_add(entry.size);
-                        let untouched_base = birth_base.entries.get(rel).is_some_and(|bm| {
+                        let birth_entry = birth_base.entries.get(rel);
+                        let untouched_base = birth_entry.is_some_and(|bm| {
                             bm.kind == entry.kind
                                 && bm.ino == entry.ino
                                 && (bm.dev == 0 || bm.dev == entry.dev)
@@ -303,34 +307,111 @@ pub(crate) fn checkpoint_create_locked(
                         let parent = rel.parent().unwrap_or_else(|| Path::new(""));
                         let dst_parent_fd = mkdir_p_beneath_fd(tmp_snap_fd.as_fd(), parent, 0o755)?;
 
+                        let mut linked_verified_base = false;
                         if untouched_base {
-                            let src_parent_fd = open_dir_beneath_fd(fork_fd.as_fd(), parent)?;
-                            linkat_beneath_fd(
-                                src_parent_fd.as_fd(),
-                                leaf,
-                                dst_parent_fd.as_fd(),
-                                leaf,
-                                rel,
-                            )?;
+                            // Prefer linking from immutable `.cow-wt/base/` (frozen under LOCK_EX)
+                            // when this birth-base inode is still live, avoiding races with live fork writes.
+                            if let Ok(base_parent_fd) = open_dir_beneath_fd(base_fd.as_fd(), parent)
+                            {
+                                if let Ok(base_st) =
+                                    fstatat_nofollow_fd(base_parent_fd.as_fd(), leaf, rel)
+                                {
+                                    if base_st.is_regular()
+                                        && !base_st.is_writable()
+                                        && base_st.ino == entry.ino
+                                        && (entry.dev == 0 || base_st.dev == entry.dev)
+                                    {
+                                        linkat_beneath_fd(
+                                            base_parent_fd.as_fd(),
+                                            leaf,
+                                            dst_parent_fd.as_fd(),
+                                            leaf,
+                                            rel,
+                                        )?;
+                                        let linked_st =
+                                            fstatat_nofollow_fd(dst_parent_fd.as_fd(), leaf, rel)?;
+                                        if linked_st.is_regular()
+                                            && !linked_st.is_writable()
+                                            && linked_st.ino == entry.ino
+                                            && (entry.dev == 0 || linked_st.dev == entry.dev)
+                                        {
+                                            linked_verified_base = true;
+                                        } else {
+                                            let _ =
+                                                unlinkat_fd(dst_parent_fd.as_fd(), leaf, 0, rel);
+                                        }
+                                    }
+                                }
+                            }
+                            // Fallback for retired birth-base inodes: link from fork_fd AND immediately
+                            // verify post-link `(dev, ino)` and read-only mode via `fstatat`.
+                            if !linked_verified_base {
+                                if let Ok(src_parent_fd) =
+                                    open_dir_beneath_fd(fork_fd.as_fd(), parent)
+                                {
+                                    if linkat_beneath_fd(
+                                        src_parent_fd.as_fd(),
+                                        leaf,
+                                        dst_parent_fd.as_fd(),
+                                        leaf,
+                                        rel,
+                                    )
+                                    .is_ok()
+                                    {
+                                        let linked_st =
+                                            fstatat_nofollow_fd(dst_parent_fd.as_fd(), leaf, rel)?;
+                                        if linked_st.is_regular()
+                                            && !linked_st.is_writable()
+                                            && linked_st.ino == entry.ino
+                                            && (entry.dev == 0 || linked_st.dev == entry.dev)
+                                        {
+                                            linked_verified_base = true;
+                                        } else {
+                                            // Concurrent writer replaced `rel` with a new/writable inode
+                                            // between scan and linkat; unlink and fall back to verified objects/.
+                                            let _ =
+                                                unlinkat_fd(dst_parent_fd.as_fd(), leaf, 0, rel);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if linked_verified_base {
+                            file_count += 1;
+                            total_bytes = total_bytes.saturating_add(entry.size);
                         } else {
-                            modified_from_base += 1;
-                            let obj_name = OsString::from(hex_root(&entry.blake3));
-                            if ensure_object_stored(
+                            // Modified file or concurrently-replaced file: copy into immutable `0400`
+                            // content-addressed `objects/<blake3>` and keep manifest consistent.
+                            let cached_hint = if untouched_base { None } else { Some(entry) };
+                            match store_live_object_verified(
                                 fork_fd.as_fd(),
                                 rel,
                                 objects_fd.as_fd(),
-                                &obj_name,
-                                entry.blake3,
+                                birth_entry,
+                                cached_hint,
+                                &mut newly_created_objects,
                             )? {
-                                newly_created_objects.push(obj_name.clone());
+                                Some((obj_name, actual_meta, changed_from_scan)) => {
+                                    linkat_beneath_fd(
+                                        objects_fd.as_fd(),
+                                        &obj_name,
+                                        dst_parent_fd.as_fd(),
+                                        leaf,
+                                        rel,
+                                    )?;
+                                    file_count += 1;
+                                    total_bytes = total_bytes.saturating_add(actual_meta.size);
+                                    modified_from_base += 1;
+                                    if changed_from_scan || untouched_base {
+                                        updated_entries.push((rel.clone(), Some(actual_meta)));
+                                    }
+                                }
+                                None => {
+                                    // File was concurrently unlinked between scan and copy; omit from manifest.
+                                    updated_entries.push((rel.clone(), None));
+                                }
                             }
-                            linkat_beneath_fd(
-                                objects_fd.as_fd(),
-                                &obj_name,
-                                dst_parent_fd.as_fd(),
-                                leaf,
-                                rel,
-                            )?;
                         }
                     }
                     EntryKind::Symlink { target } => {
@@ -351,6 +432,19 @@ pub(crate) fn checkpoint_create_locked(
                     }
                 }
             }
+            if !updated_entries.is_empty() {
+                for (rel, maybe_meta) in updated_entries {
+                    match maybe_meta {
+                        Some(meta) => {
+                            final_manifest.entries.insert(rel, meta);
+                        }
+                        None => {
+                            final_manifest.entries.remove(&rel);
+                        }
+                    }
+                }
+                final_manifest.merkle_root = compute_merkle_root(&final_manifest.entries);
+            }
             sync_dir_fd(objects_fd.as_fd(), &objects_dir)?;
             sync_tree_bottom_up_fd(
                 tmp_snap_fd.as_fd(),
@@ -367,7 +461,7 @@ pub(crate) fn checkpoint_create_locked(
                 pool.config().max_depth,
             )?;
             let tmp_snap_fd = open_dir_at_fd(snaps_fd.as_fd(), &tmp_name, &tmp_snap_path)?;
-            for (rel, entry) in &scan.manifest.entries {
+            for (rel, entry) in &final_manifest.entries {
                 if matches!(entry.kind, EntryKind::Regular { .. }) {
                     file_count += 1;
                     total_bytes = total_bytes.saturating_add(entry.size);
@@ -418,7 +512,7 @@ pub(crate) fn checkpoint_create_locked(
     };
 
     // Enforce workspace quota (including newly stored `max_checkpoint_bytes`) before publishing.
-    if let Err(quota_err) = pool.enforce_quota_locked(lock, fork) {
+    if let Err(quota_err) = pool.enforce_quota_if_bounded_locked(lock, fork) {
         let _ = backend::remove_tree_safe(&tmp_snap_path);
         for obj_name in &newly_created_objects {
             let _ = unlinkat_fd(objects_fd.as_fd(), obj_name, 0, &objects_dir);
@@ -437,7 +531,7 @@ pub(crate) fn checkpoint_create_locked(
     sync_dir_fd(snaps_fd.as_fd(), &snaps_dir)?;
 
     let manifest_path = manifests_dir.join(manifest_file_name(seq, label));
-    write_json_atomic(&manifest_path, &scan.manifest)?;
+    write_json_atomic(&manifest_path, &final_manifest)?;
 
     // Advance watermarks after hardlink creation (all live + retired base inodes were verified above).
     let post_ctime = probe_fs_ctime_ns(&pool.meta_dir().join(".ctime-probe"))?;
@@ -447,7 +541,7 @@ pub(crate) fn checkpoint_create_locked(
         seq,
         label: label.to_string(),
         created_at_ns: now_ns(),
-        merkle_root: scan.manifest.merkle_root,
+        merkle_root: final_manifest.merkle_root,
         file_count,
         total_bytes,
         modified_from_base,
@@ -646,6 +740,8 @@ pub(crate) fn checkpoint_rollback_locked(
                             let mut snap_file = open_regular_beneath_fd(snap_fd.as_fd(), rel)?;
                             let st = fstat_fd(snap_file.as_fd(), rel)?;
                             let clean = !st.is_writable()
+                                && st.ino == cp_meta.ino
+                                && (cp_meta.dev == 0 || st.dev == cp_meta.dev)
                                 && st.size == cp_meta.size
                                 && st.mtime_ns == cp_meta.mtime_ns
                                 && st.ctime_ns <= target_cp.ctime_watermark_ns;
@@ -1245,37 +1341,151 @@ fn persist_rollback_journal(
     sync_dir_fd(tx_fd.as_fd(), tx_dir)
 }
 
-fn ensure_object_stored(
+/// Stores a regular file from `fork_fd` into content-addressed read-only `objects/<blake3>`,
+/// verifying live bytes and catching any in-place tamper on a shared birth-base inode.
+///
+/// Returns `Ok(None)` if the file was concurrently unlinked (`ENOENT`), or
+/// `Ok(Some((obj_name, actual_meta, changed_from_scan)))` on success.
+fn store_live_object_verified(
     fork_fd: BorrowedFd<'_>,
     rel: &Path,
     objects_fd: BorrowedFd<'_>,
-    obj_name: &OsStr,
-    expected_blake3: [u8; 32],
-) -> Result<bool, CowError> {
-    if let Ok(st) = fstatat_nofollow_fd(objects_fd, obj_name, rel) {
-        if st.is_regular() && !st.is_writable() {
-            return Ok(false);
+    birth_entry: Option<&EntryMeta>,
+    cached_scan_entry: Option<&EntryMeta>,
+    newly_created_objects: &mut Vec<OsString>,
+) -> Result<Option<(OsString, EntryMeta, bool)>, CowError> {
+    let mut src = match open_regular_beneath_fd(fork_fd, rel) {
+        Ok(f) => f,
+        Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let src_stat = fstat_fd(src.as_fd(), rel)?;
+
+    // Fast content-deduplication path when file stat is completely unchanged since scan and
+    // an immutable `0400` object already exists in `objects/`.
+    if let Some(entry) = cached_scan_entry {
+        let same_stat = src_stat.ino == entry.ino
+            && (entry.dev == 0 || src_stat.dev == entry.dev)
+            && src_stat.size == entry.size
+            && src_stat.mtime_ns == entry.mtime_ns
+            && src_stat.ctime_ns == entry.ctime_ns
+            && (src_stat.mode & 0o777) == (entry.mode & 0o777);
+        if same_stat {
+            let obj_name = OsString::from(hex_root(&entry.blake3));
+            if let Ok(st) = fstatat_nofollow_fd(objects_fd, &obj_name, rel) {
+                if st.is_regular() && !st.is_writable() {
+                    return Ok(Some((obj_name, entry.clone(), false)));
+                }
+            }
         }
     }
-    let mut src = open_regular_beneath_fd(fork_fd, rel)?;
-    let tmp_name = OsString::from(format!(".tmp-obj-{}-{}", std::process::id(), now_ns()));
+
+    let seq = OBJ_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = OsString::from(format!(
+        ".tmp-obj-{}-{}-{seq}",
+        std::process::id(),
+        now_ns()
+    ));
     let mut dst = open_file_create_new_beneath_fd(objects_fd, &tmp_name, 0o600, rel)?;
-    if let Err(e) = copy_and_verify_blake3(&mut src, &mut dst, expected_blake3, rel) {
-        drop(dst);
-        let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
-        return Err(e);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"file\0");
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied = 0u64;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(dst);
+                let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+                return Err(CowError::io(rel, e));
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+        if let Err(e) = dst.write_all(&buf[..n]) {
+            drop(dst);
+            let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+            return Err(CowError::io(rel, e));
+        }
     }
+    let actual_blake3 = *hasher.finalize().as_bytes();
+
+    // Fail closed if a shared birth-base inode was tampered with in place.
+    if let Some(bm) = birth_entry {
+        if matches!(bm.kind, EntryKind::Regular { .. })
+            && src_stat.ino == bm.ino
+            && (bm.dev == 0 || src_stat.dev == bm.dev)
+            && (src_stat.is_writable() || actual_blake3 != bm.blake3)
+        {
+            drop(dst);
+            let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+            return Err(CowError::HardlinkInPlaceViolation {
+                path: rel.to_path_buf(),
+                base_ino: bm.ino,
+            });
+        }
+    }
+
     // Store objects strictly owner-read-only (`0400`) inside the `0700` checkpoints dir so private
     // files are never widened and deduplicated payloads stay immutable.
-    dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400))
-        .map_err(|e| CowError::io(rel, e))?;
-    dst.sync_all().map_err(|e| CowError::io(rel, e))?;
+    if let Err(e) = dst.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o400)) {
+        drop(dst);
+        let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+        return Err(CowError::io(rel, e));
+    }
+    if let Err(e) = dst.sync_all() {
+        drop(dst);
+        let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+        return Err(CowError::io(rel, e));
+    }
     drop(dst);
-    if let Err(e) = renameat_fd(objects_fd, &tmp_name, objects_fd, obj_name, rel) {
+
+    let obj_name = OsString::from(hex_root(&actual_blake3));
+    if let Ok(st) = fstatat_nofollow_fd(objects_fd, &obj_name, rel) {
+        if st.is_regular() && !st.is_writable() {
+            let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+        } else if let Err(e) = renameat_fd(objects_fd, &tmp_name, objects_fd, &obj_name, rel) {
+            let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
+            return Err(e);
+        } else {
+            newly_created_objects.push(obj_name.clone());
+        }
+    } else if let Err(e) = renameat_fd(objects_fd, &tmp_name, objects_fd, &obj_name, rel) {
         let _ = unlinkat_fd(objects_fd, &tmp_name, 0, rel);
         return Err(e);
+    } else {
+        newly_created_objects.push(obj_name.clone());
     }
-    Ok(true)
+
+    // Record `ino = 0` when falling back from a birth-base inode match so rollback always
+    // copies out of `objects/` into a fresh writable fork inode rather than hardlinking `objects/`.
+    let matches_birth_ino = birth_entry
+        .is_some_and(|bm| bm.ino == src_stat.ino && (bm.dev == 0 || bm.dev == src_stat.dev));
+    let actual_kind = EntryKind::Regular {
+        exec: src_stat.is_exec(),
+    };
+    let actual_meta = EntryMeta {
+        kind: actual_kind.clone(),
+        size: copied,
+        mtime_ns: src_stat.mtime_ns,
+        ctime_ns: src_stat.ctime_ns,
+        dev: if matches_birth_ino { 0 } else { src_stat.dev },
+        ino: if matches_birth_ino { 0 } else { src_stat.ino },
+        mode: src_stat.mode & 0o777,
+        blake3: actual_blake3,
+    };
+    let changed_from_scan = cached_scan_entry.is_none_or(|e| {
+        e.kind != actual_meta.kind
+            || e.size != actual_meta.size
+            || e.blake3 != actual_meta.blake3
+            || (e.mode & 0o777) != actual_meta.mode
+    });
+    Ok(Some((obj_name, actual_meta, changed_from_scan)))
 }
 
 fn copy_and_verify_blake3<R: Read, W: Write>(
@@ -1304,10 +1514,8 @@ fn copy_and_verify_blake3<R: Read, W: Write>(
     Ok(())
 }
 
-/// Recursively calls `fsync(2)` on every directory bottom-up (deepest children first, then `dir_fd`).
-///
-/// Sibling subdirectories at the same depth are synced concurrently via `rayon` so journaling
-/// filesystems can coalesce sibling commits while preserving strict child-before-parent durability.
+/// Recursively calls `fsync(2)` on every directory bottom-up (deepest children first, then `dir_fd`),
+/// holding strictly O(depth) open directory descriptors so wide trees never hit `EMFILE`.
 pub(crate) fn sync_tree_bottom_up_fd(
     dir_fd: BorrowedFd<'_>,
     ctx: &Path,
@@ -1320,21 +1528,13 @@ pub(crate) fn sync_tree_bottom_up_fd(
         )));
     }
     let names = read_dir_fd_entries(dir_fd, ctx)?;
-    let mut children: Vec<(std::os::fd::OwnedFd, PathBuf)> = Vec::new();
     for name in names {
         let child_ctx = ctx.join(&name);
         let stat = fstatat_nofollow_fd(dir_fd, &name, &child_ctx)?;
         if stat.is_dir() {
             let child_fd = open_dir_at_fd(dir_fd, &name, &child_ctx)?;
-            children.push((child_fd, child_ctx));
+            sync_tree_bottom_up_fd(child_fd.as_fd(), &child_ctx, depth + 1, max_depth)?;
         }
-    }
-    if children.len() > 1 {
-        children.par_iter().try_for_each(|(child_fd, child_ctx)| {
-            sync_tree_bottom_up_fd(child_fd.as_fd(), child_ctx, depth + 1, max_depth)
-        })?;
-    } else if let Some((child_fd, child_ctx)) = children.first() {
-        sync_tree_bottom_up_fd(child_fd.as_fd(), child_ctx, depth + 1, max_depth)?;
     }
     sync_dir_fd(dir_fd, ctx)
 }

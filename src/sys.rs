@@ -512,32 +512,46 @@ pub fn reap_reparented_zombies_except(direct_pids: &HashSet<libc::pid_t>) {
 
 /// Terminates and reaps all remaining descendants reparented to this subreaper process via
 /// `/proc/self/task/*/children` (Linux only; no-op on non-Linux).
+///
+/// Signals ONLY direct children of this process per round (whose PIDs cannot be reaped or recycled
+/// until this process calls `waitpid`) and lets their orphaned descendants reparent here on the
+/// next round, preventing raw-PID reuse races on grandchildren.
 pub fn kill_and_reap_subreaper_children() {
     #[cfg(target_os = "linux")]
     {
         let my_pid = std::process::id() as libc::pid_t;
-        for _round in 0..5 {
-            let descendants = collect_linux_descendant_pids(my_pid);
-            if descendants.is_empty() {
-                break;
+        for _round in 0..16 {
+            let direct_children = collect_linux_direct_child_pids(my_pid);
+            if direct_children.is_empty() {
+                let mut status: libc::c_int = 0;
+                // SAFETY: `waitpid(-1, &mut status, WNOHANG)` reaps any remaining exited child.
+                let reaped = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                if reaped <= 0 {
+                    break;
+                }
+                continue;
             }
-            // Kill deepest descendants first, then parents.
-            for &pid in descendants.iter().rev() {
+            for &pid in &direct_children {
                 if pid > 1 && pid != my_pid {
-                    // SAFETY: `pid` is a descendant read from `/proc/<self>/task/*/children`.
+                    // SAFETY: `pid` is a direct child of this subreaper process and has not been
+                    // reaped yet, so the kernel pins its PID until our `waitpid`.
                     unsafe { libc::kill(pid, libc::SIGKILL) };
                 }
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
             while std::time::Instant::now() < deadline {
                 let mut status: libc::c_int = 0;
-                // SAFETY: `waitpid(-1, &mut status, WNOHANG)` reaps any exited child without blocking.
+                // SAFETY: `waitpid(-1, &mut status, WNOHANG)` reaps any exited direct child.
                 let reaped = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-                if reaped <= 0 {
+                if reaped > 0 {
+                    continue;
+                }
+                if collect_linux_direct_child_pids(my_pid).is_empty() {
                     break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if collect_linux_descendant_pids(my_pid).is_empty() {
+            if collect_linux_direct_child_pids(my_pid).is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -546,37 +560,24 @@ pub fn kill_and_reap_subreaper_children() {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_descendant_pids(root_pid: libc::pid_t) -> Vec<libc::pid_t> {
-    use std::collections::{HashSet, VecDeque};
-    let mut visited: HashSet<libc::pid_t> = HashSet::new();
-    let mut order: Vec<libc::pid_t> = Vec::new();
-    let mut queue: VecDeque<libc::pid_t> = VecDeque::new();
-    visited.insert(root_pid);
-    queue.push_back(root_pid);
-
-    while let Some(pid) = queue.pop_front() {
-        let task_dir = if pid == root_pid {
-            std::path::PathBuf::from("/proc/self/task")
-        } else {
-            std::path::PathBuf::from(format!("/proc/{pid}/task"))
-        };
-        let Ok(rd) = std::fs::read_dir(&task_dir) else {
+fn collect_linux_direct_child_pids(my_pid: libc::pid_t) -> Vec<libc::pid_t> {
+    let mut seen: HashSet<libc::pid_t> = HashSet::new();
+    let mut children: Vec<libc::pid_t> = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
+        return children;
+    };
+    for entry in rd.flatten() {
+        let children_path = entry.path().join("children");
+        let Ok(txt) = std::fs::read_to_string(&children_path) else {
             continue;
         };
-        for entry in rd.flatten() {
-            let children_path = entry.path().join("children");
-            let Ok(txt) = std::fs::read_to_string(&children_path) else {
-                continue;
-            };
-            for tok in txt.split_whitespace() {
-                if let Ok(cpid) = tok.parse::<libc::pid_t>() {
-                    if cpid > 1 && visited.insert(cpid) {
-                        order.push(cpid);
-                        queue.push_back(cpid);
-                    }
+        for tok in txt.split_whitespace() {
+            if let Ok(cpid) = tok.parse::<libc::pid_t>() {
+                if cpid > 1 && cpid != my_pid && seen.insert(cpid) {
+                    children.push(cpid);
                 }
             }
         }
     }
-    order
+    children
 }

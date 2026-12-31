@@ -29,26 +29,33 @@ fn concurrent_directory_swap_toctou_race_zero_decoy_access_via_inotify() {
     let outer = TempDir::new().unwrap();
     let ws = outer.path().join("ws");
     let decoy = outer.path().join("decoy");
+    let control = outer.path().join("control");
     fs::create_dir_all(ws.join("sub")).unwrap();
     fs::write(ws.join("sub/data.txt"), b"inside-initial").unwrap();
     fs::create_dir_all(&decoy).unwrap();
     fs::write(decoy.join("data.txt"), b"decoy-secret").unwrap();
+    fs::create_dir_all(&control).unwrap();
+    fs::write(control.join("data.txt"), b"control-secret").unwrap();
 
     let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
     let pool = WorkspacePool::open_or_init(&ws, cfg).unwrap();
     let fork = pool.fork("race-f").unwrap();
 
     #[cfg(target_os = "linux")]
-    let inotify_fd = {
+    let (inotify_fd, wd_decoy, wd_control) = {
         // SAFETY: valid inotify_init1 flags.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         assert!(fd >= 0, "inotify_init1 failed");
         let cdecoy = CString::new(decoy.as_os_str().as_bytes()).unwrap();
+        let ccontrol = CString::new(control.as_os_str().as_bytes()).unwrap();
         let mask = libc::IN_OPEN | libc::IN_CREATE | libc::IN_MODIFY | libc::IN_MOVED_TO;
         // SAFETY: valid inotify fd and NUL-terminated path.
-        let wd = unsafe { libc::inotify_add_watch(fd, cdecoy.as_ptr(), mask) };
-        assert!(wd >= 0, "inotify_add_watch failed");
-        fd
+        let wd_d = unsafe { libc::inotify_add_watch(fd, cdecoy.as_ptr(), mask) };
+        assert!(wd_d >= 0, "inotify_add_watch(decoy) failed");
+        // SAFETY: valid inotify fd and NUL-terminated path for untouched sibling control dir.
+        let wd_c = unsafe { libc::inotify_add_watch(fd, ccontrol.as_ptr(), mask) };
+        assert!(wd_c >= 0, "inotify_add_watch(control) failed");
+        (fd, wd_d, wd_c)
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -82,19 +89,73 @@ fn concurrent_directory_swap_toctou_race_zero_decoy_access_via_inotify() {
 
     #[cfg(target_os = "linux")]
     {
+        let mut decoy_counts: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
+        let mut control_counts: BTreeMap<(u32, Vec<u8>), usize> = BTreeMap::new();
+        let mut write_events: Vec<(u32, String)> = Vec::new();
+        let write_mask = libc::IN_CREATE | libc::IN_MODIFY | libc::IN_MOVED_TO;
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
         let mut buf = [0u8; 4096];
-        // SAFETY: `inotify_fd` is a valid non-blocking fd and `buf` is writable.
-        let n = unsafe { libc::read(inotify_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+
+        loop {
+            // SAFETY: `inotify_fd` is a valid non-blocking fd and `buf` is writable.
+            let n =
+                unsafe { libc::read(inotify_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let total = n as usize;
+            let mut offset = 0usize;
+            while offset + hdr_size <= total {
+                // SAFETY: `offset + hdr_size <= total` and `read_unaligned` handles arbitrary offsets.
+                let ev = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const libc::inotify_event)
+                };
+                let name_start = offset + hdr_size;
+                let name_end = (name_start + ev.len as usize).min(total);
+                let raw_name = &buf[name_start..name_end];
+                let nul_pos = raw_name
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(raw_name.len());
+                let name = raw_name[..nul_pos].to_vec();
+                offset = name_end;
+
+                if ev.wd == wd_decoy {
+                    if (ev.mask & write_mask) != 0 {
+                        write_events.push((ev.mask, String::from_utf8_lossy(&name).into_owned()));
+                    }
+                    *decoy_counts.entry((ev.mask, name)).or_insert(0) += 1;
+                } else if ev.wd == wd_control {
+                    *control_counts.entry((ev.mask, name)).or_insert(0) += 1;
+                }
+            }
+        }
         // SAFETY: close our owned inotify fd.
         unsafe { libc::close(inotify_fd) };
+
         assert!(
-            n <= 0,
-            "decoy external directory received {n} bytes of inotify events during TOCTOU race!"
+            write_events.is_empty(),
+            "decoy external directory received write-class inotify events: {write_events:?}"
         );
+        // Any event on `decoy` not mirrored identically on the untouched sibling `control`
+        // directory indicates access from our test/engine rather than an unrelated host temp scanner.
+        for (key, &d_cnt) in &decoy_counts {
+            let c_cnt = control_counts.get(key).copied().unwrap_or(0);
+            assert!(
+                d_cnt <= c_cnt,
+                "decoy received unmatched inotify event (mask={:#x}, name={:?}): decoy_count={d_cnt} > control_count={c_cnt}; decoy={decoy_counts:?}, control={control_counts:?}",
+                key.0,
+                String::from_utf8_lossy(&key.1)
+            );
+        }
     }
 
     assert_eq!(fs::read(decoy.join("data.txt")).unwrap(), b"decoy-secret");
     assert_eq!(fs::read_dir(&decoy).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(control.join("data.txt")).unwrap(),
+        b"control-secret"
+    );
 }
 
 #[test]
@@ -346,7 +407,7 @@ fn pool_lock_reentrancy_returns_error_and_shared_locks_allow_concurrent_readers(
     }
 
     // 2. Two shared locks coexist across threads while blocking an exclusive waiter until release.
-    let barrier = Arc::new(Barrier::new(2));
+    let barrier = Arc::new(Barrier::new(3));
     let ex_acquired = Arc::new(AtomicBool::new(false));
     let p1 = lock_path.clone();
     let p2 = lock_path.clone();
@@ -371,8 +432,8 @@ fn pool_lock_reentrancy_returns_error_and_shared_locks_allow_concurrent_readers(
         thread::sleep(Duration::from_millis(80));
     });
 
-    // Give shared readers a brief moment to acquire before spawning exclusive waiter.
-    thread::sleep(Duration::from_millis(20));
+    // Wait until BOTH shared readers hold LOCK_SH before spawning the exclusive waiter.
+    barrier.wait();
     let w = thread::spawn(move || {
         let _g = PoolLock::acquire_exclusive(&p3).unwrap();
         ex_flag_write.store(true, Ordering::SeqCst);
@@ -639,4 +700,20 @@ fn fork_submount_policy_and_readdir_errno_discipline_unit_coverage() {
         custom_cfg.external_hardlink_policy,
         ExternalHardlinkPolicy::Warn
     );
+}
+
+#[test]
+fn large_pnpm_style_symlink_tree_scales_step_budget() {
+    let mut entries: BTreeMap<PathBuf, EntryKind> = BTreeMap::new();
+    for i in 0..25_000usize {
+        entries.insert(
+            PathBuf::from(format!("node_modules/.bin/c{i}")),
+            EntryKind::Symlink {
+                target: BString::from(format!("../.store/p{i}/cli.js")),
+            },
+        );
+    }
+    let stats = validate_symlink_chains_with_stats(&entries).unwrap();
+    assert_eq!(stats.links_checked, 25_000);
+    assert!(stats.total_steps > MAX_SCAN_SYMLINK_STEPS);
 }

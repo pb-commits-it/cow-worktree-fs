@@ -766,6 +766,10 @@ pub enum PatchOp {
         canonical_mode: String,
         size: u64,
         blake3: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_blake3: Option<String>,
     },
     AddSymlink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -786,6 +790,10 @@ pub enum PatchOp {
         target: Option<String>,
         target_hex: String,
         blake3: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_blake3: Option<String>,
     },
     AddDir {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,6 +801,10 @@ pub enum PatchOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path_hex: Option<String>,
         mode: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_blake3: Option<String>,
     },
     Delete {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -801,6 +813,10 @@ pub enum PatchOp {
         path_hex: Option<String>,
         #[serde(default)]
         was_dir: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_blake3: Option<String>,
     },
 }
 
@@ -869,6 +885,55 @@ fn compute_keyed_bundle_mac(key: &[u8; 32], bundle_blake3: &str) -> String {
     h.update(b"cow-wt-bundle-mac-v1\0");
     h.update(bundle_blake3.as_bytes());
     hex_root(h.finalize().as_bytes())
+}
+
+fn canonical_entry_kind(kind: &EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Regular { exec: false } => "regular",
+        EntryKind::Regular { exec: true } => "regular_exec",
+        EntryKind::Symlink { .. } => "symlink",
+        EntryKind::Dir => "dir",
+    }
+}
+
+fn preimage_fields(birth_entry: Option<&EntryMeta>) -> (Option<String>, Option<String>) {
+    match birth_entry {
+        Some(bm) => (
+            Some(canonical_entry_kind(&bm.kind).to_string()),
+            Some(hex_root(&bm.blake3)),
+        ),
+        None => (None, None),
+    }
+}
+
+fn validate_op_preimage<'a>(
+    base_kind: &'a Option<String>,
+    base_blake3: &'a Option<String>,
+    rel: &Path,
+) -> Result<Option<(&'a str, [u8; 32])>, CowError> {
+    match (base_kind.as_deref(), base_blake3.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(kind), Some(hex)) => {
+            if !matches!(kind, "regular" | "regular_exec" | "symlink" | "dir") {
+                return Err(CowError::CorruptedMetadata(format!(
+                    "invalid patch op base_kind `{kind}` at `{}`",
+                    rel.display()
+                )));
+            }
+            if hex.to_ascii_lowercase() != hex {
+                return Err(CowError::CorruptedMetadata(format!(
+                    "non-canonical uppercase base_blake3 `{hex}` at `{}`",
+                    rel.display()
+                )));
+            }
+            let hash = decode_hex_32(hex, "patch op base_blake3")?;
+            Ok(Some((kind, hash)))
+        }
+        _ => Err(CowError::CorruptedMetadata(format!(
+            "incomplete patch op pre-image metadata at `{}` (base_kind and base_blake3 must both be present or both omitted)",
+            rel.display()
+        ))),
+    }
 }
 
 fn resolve_op_path(
@@ -1074,15 +1139,52 @@ fn verify_patch_bundle_internal(
                 size,
                 blake3,
                 ..
+            } => {
+                let rel = resolve_op_path(path, path_hex, limits)?;
+                if !seen_paths.insert(rel.clone()) {
+                    return Err(CowError::CorruptedMetadata(format!(
+                        "duplicate patch op path `{}`",
+                        rel.display()
+                    )));
+                }
+                if *size > limits.max_blob_bytes {
+                    return Err(CowError::LimitExceeded(format!(
+                        "bundle blob `{}` declared size {} exceeds max_blob_bytes {}",
+                        rel.display(),
+                        size,
+                        limits.max_blob_bytes
+                    )));
+                }
+                let _ = decode_hex_32(blake3, "regular op blake3")?;
+                let lower_hex = blake3.to_ascii_lowercase();
+                if lower_hex != *blake3 {
+                    return Err(CowError::CorruptedMetadata(format!(
+                        "non-canonical uppercase blob digest `{blake3}`"
+                    )));
+                }
+                if let Some(&prev_sz) = expected_blobs.get(&lower_hex) {
+                    if prev_sz != *size {
+                        return Err(CowError::CorruptedMetadata(format!(
+                            "conflicting declared sizes for blob `{lower_hex}`"
+                        )));
+                    }
+                } else {
+                    expected_blobs.insert(lower_hex, *size);
+                }
+                non_dir_paths.insert(rel.clone());
+                record_ancestors(&rel, &mut dir_needed_paths);
             }
-            | PatchOp::ModifyRegular {
+            PatchOp::ModifyRegular {
                 path,
                 path_hex,
                 size,
                 blake3,
+                base_kind,
+                base_blake3,
                 ..
             } => {
                 let rel = resolve_op_path(path, path_hex, limits)?;
+                let _ = validate_op_preimage(base_kind, base_blake3, &rel)?;
                 if !seen_paths.insert(rel.clone()) {
                     return Err(CowError::CorruptedMetadata(format!(
                         "duplicate patch op path `{}`",
@@ -1122,13 +1224,6 @@ fn verify_patch_bundle_internal(
                 target,
                 target_hex,
                 blake3,
-            }
-            | PatchOp::ModifySymlink {
-                path,
-                path_hex,
-                target,
-                target_hex,
-                blake3,
             } => {
                 let rel = resolve_op_path(path, path_hex, limits)?;
                 if !seen_paths.insert(rel.clone()) {
@@ -1155,8 +1250,50 @@ fn verify_patch_bundle_internal(
                 non_dir_paths.insert(rel.clone());
                 record_ancestors(&rel, &mut dir_needed_paths);
             }
-            PatchOp::AddDir { path, path_hex, .. } => {
+            PatchOp::ModifySymlink {
+                path,
+                path_hex,
+                target,
+                target_hex,
+                blake3,
+                base_kind,
+                base_blake3,
+            } => {
                 let rel = resolve_op_path(path, path_hex, limits)?;
+                let _ = validate_op_preimage(base_kind, base_blake3, &rel)?;
+                if !seen_paths.insert(rel.clone()) {
+                    return Err(CowError::CorruptedMetadata(format!(
+                        "duplicate patch op path `{}`",
+                        rel.display()
+                    )));
+                }
+                let raw_target = resolve_symlink_target(&rel, target, target_hex)?;
+                let exp_hash = crate::merkle::manifest::hash_symlink_target(&raw_target);
+                let decl_hash = decode_hex_32(blake3, "symlink op blake3")?;
+                if exp_hash != decl_hash {
+                    return Err(CowError::CorruptedMetadata(format!(
+                        "symlink op `{}` blake3 disagrees with target bytes",
+                        rel.display()
+                    )));
+                }
+                symlink_kinds.insert(
+                    rel.clone(),
+                    EntryKind::Symlink {
+                        target: BString::from(raw_target),
+                    },
+                );
+                non_dir_paths.insert(rel.clone());
+                record_ancestors(&rel, &mut dir_needed_paths);
+            }
+            PatchOp::AddDir {
+                path,
+                path_hex,
+                base_kind,
+                base_blake3,
+                ..
+            } => {
+                let rel = resolve_op_path(path, path_hex, limits)?;
+                let _ = validate_op_preimage(base_kind, base_blake3, &rel)?;
                 if !seen_paths.insert(rel.clone()) {
                     return Err(CowError::CorruptedMetadata(format!(
                         "duplicate patch op path `{}`",
@@ -1170,8 +1307,11 @@ fn verify_patch_bundle_internal(
                 path,
                 path_hex,
                 was_dir,
+                base_kind,
+                base_blake3,
             } => {
                 let rel = resolve_op_path(path, path_hex, limits)?;
+                let _ = validate_op_preimage(base_kind, base_blake3, &rel)?;
                 if !seen_paths.insert(rel.clone()) {
                     return Err(CowError::CorruptedMetadata(format!(
                         "duplicate patch op path `{}`",
@@ -1510,7 +1650,7 @@ pub(crate) fn export_patch_bundle_locked(
     if pool.probe_strategy() == CowStrategy::HardlinkCow {
         pool.verify_hardlink_inodes_readonly_locked(lock, &state, &cur_base)?;
     }
-    pool.enforce_quota_locked(lock, fork)?;
+    pool.enforce_quota_if_bounded_locked(lock, fork)?;
 
     let birth_base = pool.load_birth_base_pub(&rec.birth_merkle_root)?;
     let (diff, fork_manifest, ext_links) =
@@ -1573,6 +1713,7 @@ fn write_bundle_contents(
             rel,
             meta,
             true,
+            None,
             &mut written_blobs,
         )?;
         op_rows.push((rel.as_os_str().as_bytes().to_vec(), op));
@@ -1584,22 +1725,24 @@ fn write_bundle_contents(
             rel,
             meta,
             false,
+            birth_base.entries.get(rel),
             &mut written_blobs,
         )?;
         op_rows.push((rel.as_os_str().as_bytes().to_vec(), op));
     }
     for rel in &diff.deleted {
         let (path, path_hex) = encode_canonical_path(rel);
-        let was_dir = matches!(
-            birth_base.entries.get(rel).map(|m| &m.kind),
-            Some(EntryKind::Dir)
-        );
+        let birth_entry = birth_base.entries.get(rel);
+        let was_dir = matches!(birth_entry.map(|m| &m.kind), Some(EntryKind::Dir));
+        let (base_kind, base_blake3) = preimage_fields(birth_entry);
         op_rows.push((
             rel.as_os_str().as_bytes().to_vec(),
             PatchOp::Delete {
                 path,
                 path_hex,
                 was_dir,
+                base_kind,
+                base_blake3,
             },
         ));
     }
@@ -1664,9 +1807,11 @@ fn build_patch_op(
     rel: &Path,
     meta: &EntryMeta,
     is_add: bool,
+    birth_entry: Option<&EntryMeta>,
     written_blobs: &mut BTreeMap<String, u64>,
 ) -> Result<PatchOp, CowError> {
     let (path, path_hex) = encode_canonical_path(rel);
+    let (base_kind, base_blake3) = preimage_fields(birth_entry);
     match &meta.kind {
         EntryKind::Regular { .. } => {
             let blob_hex = hex_root(&meta.blake3);
@@ -1719,6 +1864,8 @@ fn build_patch_op(
                     canonical_mode,
                     size: actual_size,
                     blake3: blob_hex,
+                    base_kind,
+                    base_blake3,
                 })
             }
         }
@@ -1743,6 +1890,8 @@ fn build_patch_op(
                     target: t_utf8,
                     target_hex: t_hex,
                     blake3: h_hex,
+                    base_kind,
+                    base_blake3,
                 })
             }
         }
@@ -1750,6 +1899,8 @@ fn build_patch_op(
             path,
             path_hex,
             mode: meta.mode & 0o777,
+            base_kind,
+            base_blake3,
         }),
     }
 }
@@ -1794,26 +1945,23 @@ pub(crate) fn apply_patch_bundle_locked(
     }
 
     let cur_base_hex = hex_root(&base.merkle_root);
-    if strict_base && cur_base_hex != verified.manifest.base_merkle_root {
+    let base_drifted = cur_base_hex != verified.manifest.base_merkle_root;
+    if strict_base && base_drifted {
         return Err(MergeError::Backend(CowError::CorruptedMetadata(format!(
             "strict-base mismatch: pool base is `{cur_base_hex}`, bundle requires `{}`",
             verified.manifest.base_merkle_root
         ))));
     }
 
-    // Build `WorkspaceDiff` directly from the already-verified in-memory `manifest` (zero re-parse).
+    // Build `WorkspaceDiff` directly from the already-verified in-memory `manifest` (zero re-parse),
+    // enforcing 3-way per-op pre-image conflict checks against `base` so stale bundles never clobber
+    // later merged work even when `--strict-base` is not set.
+    let bundle_fid = ForkId("patch-bundle".into());
     let mut diff = WorkspaceDiff::default();
+    let mut stale_conflicts: Vec<MergeConflict> = Vec::new();
     for op in &verified.manifest.ops {
         match op {
             PatchOp::AddRegular {
-                path,
-                path_hex,
-                mode,
-                canonical_mode,
-                size,
-                blake3,
-            }
-            | PatchOp::ModifyRegular {
                 path,
                 path_hex,
                 mode,
@@ -1840,20 +1988,92 @@ pub(crate) fn apply_patch_bundle_locked(
                     },
                     blake3: hash,
                 };
-                if base.entries.contains_key(&rel) {
-                    diff.modified.insert(rel, entry_meta);
-                } else {
-                    diff.added.insert(rel, entry_meta);
+                match base.entries.get(&rel) {
+                    None => {
+                        diff.added.insert(rel, entry_meta);
+                    }
+                    Some(cur) if cur.kind == entry_meta.kind && cur.blake3 == entry_meta.blake3 => {
+                    }
+                    Some(cur) => {
+                        stale_conflicts.push(MergeConflict::AddAddDivergent {
+                            path: rel,
+                            forks: vec![
+                                (ForkId("current-base".into()), cur.blake3),
+                                (bundle_fid.clone(), entry_meta.blake3),
+                            ],
+                        });
+                    }
+                }
+            }
+            PatchOp::ModifyRegular {
+                path,
+                path_hex,
+                mode,
+                canonical_mode,
+                size,
+                blake3,
+                base_kind,
+                base_blake3,
+            } => {
+                let rel = resolve_op_path(path, path_hex, &limits)?;
+                let pre = validate_op_preimage(base_kind, base_blake3, &rel)?;
+                let hash = decode_hex_32(blake3, "apply regular blake3")?;
+                let exec = canonical_mode == "100755" || (*mode & 0o111) != 0;
+                let entry_meta = EntryMeta {
+                    kind: EntryKind::Regular { exec },
+                    size: *size,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode: if *mode != 0 {
+                        *mode & 0o777
+                    } else if exec {
+                        0o755
+                    } else {
+                        0o644
+                    },
+                    blake3: hash,
+                };
+                match (pre, base.entries.get(&rel)) {
+                    (Some((pre_kind, pre_hash)), Some(cur))
+                        if canonical_entry_kind(&cur.kind) == pre_kind
+                            && cur.blake3 == pre_hash =>
+                    {
+                        diff.modified.insert(rel, entry_meta);
+                    }
+                    (Some(_), Some(cur))
+                        if cur.kind == entry_meta.kind && cur.blake3 == entry_meta.blake3 => {}
+                    (Some((_, pre_hash)), Some(cur)) => {
+                        stale_conflicts.push(MergeConflict::ModifyModify {
+                            path: rel,
+                            base: Some(pre_hash),
+                            ours: cur.blake3,
+                            theirs: entry_meta.blake3,
+                        });
+                    }
+                    (Some(_), None) => {
+                        stale_conflicts.push(MergeConflict::ModifyDelete {
+                            path: rel,
+                            modified_by: bundle_fid.clone(),
+                            deleted_by: ForkId("current-base".into()),
+                        });
+                    }
+                    (None, Some(_)) if !base_drifted => {
+                        diff.modified.insert(rel, entry_meta);
+                    }
+                    (None, None) if !base_drifted => {
+                        diff.added.insert(rel, entry_meta);
+                    }
+                    (None, _) => {
+                        return Err(MergeError::Backend(CowError::CorruptedMetadata(format!(
+                            "patch bundle op at `{}` lacks base pre-image required to safely apply onto drifted workspace base",
+                            rel.display()
+                        ))));
+                    }
                 }
             }
             PatchOp::AddSymlink {
-                path,
-                path_hex,
-                target,
-                target_hex,
-                blake3,
-            }
-            | PatchOp::ModifySymlink {
                 path,
                 path_hex,
                 target,
@@ -1875,18 +2095,95 @@ pub(crate) fn apply_patch_bundle_locked(
                     mode: 0o777,
                     blake3: hash,
                 };
-                if base.entries.contains_key(&rel) {
-                    diff.modified.insert(rel, entry_meta);
-                } else {
-                    diff.added.insert(rel, entry_meta);
+                match base.entries.get(&rel) {
+                    None => {
+                        diff.added.insert(rel, entry_meta);
+                    }
+                    Some(cur) if cur.kind == entry_meta.kind && cur.blake3 == entry_meta.blake3 => {
+                    }
+                    Some(cur) => {
+                        stale_conflicts.push(MergeConflict::AddAddDivergent {
+                            path: rel,
+                            forks: vec![
+                                (ForkId("current-base".into()), cur.blake3),
+                                (bundle_fid.clone(), entry_meta.blake3),
+                            ],
+                        });
+                    }
+                }
+            }
+            PatchOp::ModifySymlink {
+                path,
+                path_hex,
+                target,
+                target_hex,
+                blake3,
+                base_kind,
+                base_blake3,
+            } => {
+                let rel = resolve_op_path(path, path_hex, &limits)?;
+                let pre = validate_op_preimage(base_kind, base_blake3, &rel)?;
+                let raw_target = resolve_symlink_target(&rel, target, target_hex)?;
+                let hash = decode_hex_32(blake3, "apply symlink blake3")?;
+                let entry_meta = EntryMeta {
+                    kind: EntryKind::Symlink {
+                        target: BString::from(raw_target),
+                    },
+                    size: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o777,
+                    blake3: hash,
+                };
+                match (pre, base.entries.get(&rel)) {
+                    (Some((pre_kind, pre_hash)), Some(cur))
+                        if canonical_entry_kind(&cur.kind) == pre_kind
+                            && cur.blake3 == pre_hash =>
+                    {
+                        diff.modified.insert(rel, entry_meta);
+                    }
+                    (Some(_), Some(cur))
+                        if cur.kind == entry_meta.kind && cur.blake3 == entry_meta.blake3 => {}
+                    (Some((_, pre_hash)), Some(cur)) => {
+                        stale_conflicts.push(MergeConflict::ModifyModify {
+                            path: rel,
+                            base: Some(pre_hash),
+                            ours: cur.blake3,
+                            theirs: entry_meta.blake3,
+                        });
+                    }
+                    (Some(_), None) => {
+                        stale_conflicts.push(MergeConflict::ModifyDelete {
+                            path: rel,
+                            modified_by: bundle_fid.clone(),
+                            deleted_by: ForkId("current-base".into()),
+                        });
+                    }
+                    (None, Some(_)) if !base_drifted => {
+                        diff.modified.insert(rel, entry_meta);
+                    }
+                    (None, None) if !base_drifted => {
+                        diff.added.insert(rel, entry_meta);
+                    }
+                    (None, _) => {
+                        return Err(MergeError::Backend(CowError::CorruptedMetadata(format!(
+                            "patch bundle op at `{}` lacks base pre-image required to safely apply onto drifted workspace base",
+                            rel.display()
+                        ))));
+                    }
                 }
             }
             PatchOp::AddDir {
                 path,
                 path_hex,
                 mode,
+                base_kind,
+                base_blake3,
             } => {
                 let rel = resolve_op_path(path, path_hex, &limits)?;
+                let pre = validate_op_preimage(base_kind, base_blake3, &rel)?;
                 let entry_meta = EntryMeta {
                     kind: EntryKind::Dir,
                     size: 0,
@@ -1897,20 +2194,86 @@ pub(crate) fn apply_patch_bundle_locked(
                     mode: if *mode != 0 { *mode & 0o777 } else { 0o755 },
                     blake3: hash_dir(),
                 };
-                if base.entries.contains_key(&rel) {
-                    diff.modified.insert(rel, entry_meta);
-                } else {
-                    diff.added.insert(rel, entry_meta);
+                match (pre, base.entries.get(&rel)) {
+                    (None, None) => {
+                        diff.added.insert(rel, entry_meta);
+                    }
+                    (None, Some(cur)) if matches!(cur.kind, EntryKind::Dir) => {}
+                    (None, Some(cur)) => {
+                        stale_conflicts.push(MergeConflict::AddAddDivergent {
+                            path: rel,
+                            forks: vec![
+                                (ForkId("current-base".into()), cur.blake3),
+                                (bundle_fid.clone(), entry_meta.blake3),
+                            ],
+                        });
+                    }
+                    (Some((pre_kind, pre_hash)), Some(cur))
+                        if canonical_entry_kind(&cur.kind) == pre_kind
+                            && cur.blake3 == pre_hash =>
+                    {
+                        diff.modified.insert(rel, entry_meta);
+                    }
+                    (Some(_), Some(cur)) if matches!(cur.kind, EntryKind::Dir) => {}
+                    (Some((_, pre_hash)), Some(cur)) => {
+                        stale_conflicts.push(MergeConflict::ModifyModify {
+                            path: rel,
+                            base: Some(pre_hash),
+                            ours: cur.blake3,
+                            theirs: entry_meta.blake3,
+                        });
+                    }
+                    (Some(_), None) => {
+                        stale_conflicts.push(MergeConflict::ModifyDelete {
+                            path: rel,
+                            modified_by: bundle_fid.clone(),
+                            deleted_by: ForkId("current-base".into()),
+                        });
+                    }
                 }
             }
-            PatchOp::Delete { path, path_hex, .. } => {
+            PatchOp::Delete {
+                path,
+                path_hex,
+                base_kind,
+                base_blake3,
+                ..
+            } => {
                 let rel = resolve_op_path(path, path_hex, &limits)?;
-                diff.deleted.insert(rel);
+                let pre = validate_op_preimage(base_kind, base_blake3, &rel)?;
+                match (pre, base.entries.get(&rel)) {
+                    (Some(_), None) => {}
+                    (Some((pre_kind, pre_hash)), Some(cur))
+                        if canonical_entry_kind(&cur.kind) == pre_kind
+                            && cur.blake3 == pre_hash =>
+                    {
+                        diff.deleted.insert(rel);
+                    }
+                    (Some(_), Some(_)) => {
+                        stale_conflicts.push(MergeConflict::ModifyDelete {
+                            path: rel,
+                            modified_by: ForkId("current-base".into()),
+                            deleted_by: bundle_fid.clone(),
+                        });
+                    }
+                    (None, _) if !base_drifted => {
+                        diff.deleted.insert(rel);
+                    }
+                    (None, _) => {
+                        return Err(MergeError::Backend(CowError::CorruptedMetadata(format!(
+                            "patch bundle delete at `{}` lacks base pre-image required to safely apply onto drifted workspace base",
+                            rel.display()
+                        ))));
+                    }
+                }
             }
         }
     }
 
-    let bundle_fid = ForkId("patch-bundle".into());
+    if !stale_conflicts.is_empty() {
+        return Err(MergeError::Conflicts(stale_conflicts));
+    }
+
     let plan = solve_nway(&base, &[(bundle_fid.clone(), diff)]).map_err(MergeError::Conflicts)?;
     validate_projected_symlinks(&base, &plan)?;
     let root_conflicts = verify_root_matches_base(pool.root(), &base, &plan)?;

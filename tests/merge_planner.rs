@@ -602,6 +602,36 @@ fn legacy_v01_applying_journal_recovery_restores_backups_cleanly() {
     assert!(!tx_dir.exists());
 }
 
+#[test]
+fn planner_taints_unreadable_chmod_000_fork_without_aborting_healthy_siblings() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/seed.txt"), b"seed\n").unwrap();
+    let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+    let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+
+    let good = pool.fork("good-0").unwrap();
+    let bad = pool.fork("bad-0").unwrap();
+    good.write_cow("src/good.txt", b"healthy-edit\n").unwrap();
+
+    let unreadable = bad.path().join("src/secret.txt");
+    fs::write(&unreadable, b"locked-down\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let report_res = pool.plan_merge(&[ForkId("good-0".into()), ForkId("bad-0".into())], false);
+
+    // Restore permissions unconditionally so TempDir cleanup succeeds.
+    let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+
+    let report =
+        report_res.expect("one unreadable fork must not abort plan_merge for healthy siblings");
+    assert_eq!(report.clean_subset, vec![ForkId("good-0".into())]);
+    assert!(report
+        .tainted_forks
+        .get(&ForkId("bad-0".into()))
+        .is_some_and(|kinds| kinds.contains(&ConflictKind::ForkUnscannable)));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 

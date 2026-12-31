@@ -4,6 +4,7 @@ use cow_worktree_fs::{
 };
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -707,5 +708,116 @@ fn cli_init_quota_show_set_and_exit_code_3_end_to_end() {
             .unwrap()
             .code(),
         Some(0)
+    );
+}
+
+fn run_cow_wt_with_nofile(root: &str, args: &[&str], nofile_soft: u64) -> std::process::Output {
+    let mut cmd = Command::new(cow_wt_bin());
+    cmd.arg("--root").arg(root).args(args);
+    // SAFETY: `pre_exec` invokes only async-signal-safe `getrlimit`/`setrlimit` in the child
+    // right before `execve`, isolating the lowered FD limit strictly to the spawned `cow-wt` process.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut rl = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let target = (nofile_soft as libc::rlim_t).min(rl.rlim_max);
+            rl.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.output().unwrap()
+}
+
+#[test]
+fn wide_tree_1000_subdirs_succeeds_under_rlimit_nofile_256() {
+    let dir = TempDir::new().unwrap();
+    let ext_out = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/main.txt"), b"main\n").unwrap();
+    let nm = dir.path().join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+    for i in 0..1000usize {
+        let pkg = nm.join(format!("pkg{i}"));
+        fs::create_dir(&pkg).unwrap();
+        fs::write(pkg.join("index.js"), format!("module.exports = {i};\n")).unwrap();
+    }
+
+    let root = dir.path().to_str().unwrap();
+    let init_out = run_cow_wt_with_nofile(root, &["init"], 256);
+    assert!(
+        init_out.status.success(),
+        "init under RLIMIT_NOFILE=256 failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let fork_out = run_cow_wt_with_nofile(root, &["fork", "--count", "2", "--prefix", "w"], 256);
+    assert!(
+        fork_out.status.success(),
+        "fork under RLIMIT_NOFILE=256 failed: {}",
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+
+    let w0_file = dir.path().join(".cow-wt/forks/w-0/src/main.txt");
+    fs::remove_file(&w0_file).unwrap();
+    fs::write(&w0_file, b"changed-0\n").unwrap();
+
+    // Unbounded pool: diff, plan, quota show, checkpoint create/rollback, export, and merge MUST all succeed.
+    let bundle_0 = ext_out.path().join("wide-bundle-0");
+    for args in [
+        vec!["diff", "w-0"],
+        vec!["plan", "w-0"],
+        vec!["quota", "show", "w-0"],
+        vec!["checkpoint", "create", "w-0", "cp1"],
+        vec!["checkpoint", "rollback", "w-0", "cp1"],
+        vec!["export", "w-0", "--out", bundle_0.to_str().unwrap()],
+        vec!["merge", "w-0"],
+    ] {
+        let out = run_cow_wt_with_nofile(root, &args, 256);
+        assert!(
+            out.status.success(),
+            "cow-wt {:?} failed under RLIMIT_NOFILE=256: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read(dir.path().join("src/main.txt")).unwrap(),
+        b"changed-0\n"
+    );
+
+    // Bounded quota active: verify DFS quota walk also stays strictly O(depth) under RLIMIT_NOFILE=256.
+    let qset = run_cow_wt_with_nofile(root, &["quota", "set", "--max-delta-bytes", "1048576"], 256);
+    assert!(qset.status.success());
+
+    let w1_file = dir.path().join(".cow-wt/forks/w-1/src/extra.txt");
+    fs::write(&w1_file, b"extra-1\n").unwrap();
+    let bundle_1 = ext_out.path().join("wide-bundle-1");
+    for args in [
+        vec!["quota", "show", "w-1"],
+        vec!["plan", "w-1"],
+        vec!["checkpoint", "create", "w-1", "cp-bounded"],
+        vec!["export", "w-1", "--out", bundle_1.to_str().unwrap()],
+        vec!["merge", "w-1"],
+    ] {
+        let out = run_cow_wt_with_nofile(root, &args, 256);
+        assert!(
+            out.status.success(),
+            "bounded cow-wt {:?} failed under RLIMIT_NOFILE=256: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read(dir.path().join("src/extra.txt")).unwrap(),
+        b"extra-1\n"
     );
 }

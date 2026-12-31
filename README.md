@@ -48,8 +48,8 @@ Zero-FUSE, zero-daemon Copy-on-Write speculative workspace engine (`cow_worktree
 - **Not a same-UID OS sandbox:** `cow-wt` executes under the invoking user's UID and does not replace a container, PID namespace, or seccomp sandbox for hostile untrusted code. Same-UID processes can write directly to `/tmp`, `$HOME`, or `.cow-wt/`.
 - **External-hardlink confused-deputy hygiene:** A fork file is classified as an external hardlink **only** if its inode is not a known birth-base inode (live or retired) **and** `st_nlink` exceeds its in-fork link count. Intra-fork hardlinks (`ln a b`) and ephemera cache stores (`node_modules/**`, `.venv/**`, `target/**`) are permitted under default `ExternalHardlinkPolicy::Reject`; non-ephemera external links (e.g. smuggling `.cow-wt/state.json` or an outside file into `src/`) are blocked at merge, plan, checkpoint, and export.
 - **Residual HardlinkCow watermark race & tamper recovery:** Link-mutating operations verify all live `.cow-wt/base/` inodes and all active `retired_base_inodes` under `LOCK_EX` before advancing watermarks; a concurrent same-UID tamper occurring strictly between an inode's check and the post-operation ctime probe could fall at or below the new watermark. If a shared hardlink inode is tampered, normal operations (including `discard`) fail closed; use `cow-wt discard --force <tainted-fork>...` to remove the tainted fork(s) without advancing watermarks over unverified inodes.
-- **Quota polling overshoot & `exec` subreaper scope:** Live quota monitoring runs lock-free at `max(50ms, 4 * last_walk_ms).min(2000ms)` (capping walk overhead to `<= 20%` of one core per active fork); live overshoot is bounded by `write_rate * (interval + walk_duration)`, backed by fail-closed checks on `write_cow` (O(1) bypass when unbounded), `checkpoint create`, `plan`, and `merge`. On Linux, the `cow-wt exec` CLI sets `PR_SET_CHILD_SUBREAPER` and kills/reaps all remaining reparented descendants before exit (note: this also terminates intentional background daemons such as `sccache` or test servers spawned by the command). Library callers (`run_parallel_exec`) and non-Linux hosts rely on process groups + bounded `200 ms` non-blocking pipe drain (`pipe_drain_timed_out`) and require a PID namespace or delegated cgroup v2 (`cgroup.kill`) to kill hostile same-UID `setsid(2)` descendants.
-- **Patch bundle integrity vs. authenticity:** Unpinned `receipt.json` proves tamper-evident **integrity**, not origin **authenticity**. Pin `bundle_blake3` over a trusted channel with `--expect-blake3 <hex>`, or use shared-key `export_patch_bundle_keyed` / `verify_patch_bundle_keyed`.
+- **Quota polling overshoot, `max_allocated_bytes`, & `exec` subreaper/lease scope:** Live quota monitoring runs lock-free at `max(50ms, 4 * last_walk_ms).min(2000ms)` (capping walk overhead to `<= 20%` of one core per active fork); live overshoot is bounded by `write_rate * (interval + walk_duration)`, backed by fail-closed checks on `write_cow` (O(1) bypass when unbounded), `checkpoint create`, `plan`, and `merge`. On `HardlinkCow`, `max_allocated_bytes` counts `st_blocks * 512` across unique inodes reachable from the fork (including shared read-only base hardlinks), so pair it with `max_delta_bytes` to bound fork-local CoW divergence. Per-fork `flock` busy leases (`leases/*.lock`) are held by the `cow-wt exec` process only: if `cow-wt exec` itself is killed (`SIGKILL`) before its child processes exit, the kernel releases the lease and surviving child processes could still write into a fork replaced by `rollback` or `discard`. On Linux, the `cow-wt exec` CLI sets `PR_SET_CHILD_SUBREAPER` and kills/reaps remaining reparented direct children per round before exit (note: this also terminates intentional background daemons such as `sccache` or test servers spawned by the command). Library callers (`run_parallel_exec`) and non-Linux hosts rely on process groups + bounded `200 ms` non-blocking pipe drain (`pipe_drain_timed_out`) and require a PID namespace or delegated cgroup v2 (`cgroup.kill`) to kill hostile same-UID `setsid(2)` descendants.
+- **Patch bundle 3-way base-drift checks, integrity & authenticity:** Every exported patch op records its birth-base pre-image (`base_kind` + `base_blake3`, or absent for adds). By default, `cow-wt bundle apply` enforces 3-way conflict detection against the target pool's current base, applying cleanly across disjoint base changes and refusing with exit `2` (`ModifyModify`, `ModifyDelete`, `AddAddDivergent`, or D/F conflicts) whenever a touched path drifted incompatibly; pass `--strict-base` to require exact whole-tree `base_merkle_root` equality (exit `1` on any base change). Unpinned `receipt.json` proves tamper-evident **integrity**, not origin **authenticity** — pin `bundle_blake3` over a trusted channel with `--expect-blake3 <hex>`, or use shared-key `export_patch_bundle_keyed` / `verify_patch_bundle_keyed`.
 - **Pool downgrade (`v0.2.0` `format_version = 2` → `v0.1.0`):** `v0.2.0` upgrades `v0.1.0` `.cow-wt/` pools smoothly on open (reconstructing `retired_base_inodes` and replaying any legacy `v0.1` `Applying` journals). Before reopening a `v0.2.0` pool with a `v0.1.0` binary, run `cow-wt discard --all` and remove `.cow-wt/` so `v0.1.0` re-initializes cleanly.
 
 ## Unified CLI Exit-Code Table
@@ -77,7 +77,7 @@ cow-wt fork --count 16 --prefix agent --json
 
 # 3. Execute parallel agent commands with isolated TMPDIR, leases & live quota monitoring
 cow-wt exec --forks agent-0..agent-15 --parallel 8 --timeout-secs 60 -- \
-  sh -c 'echo "$COW_FORK_ID" > "src/${COW_FORK_ID}.txt"'
+  sh -c 'mkdir -p src && echo "$COW_FORK_ID" > "src/${COW_FORK_ID}.txt"'
 
 # 4. Create stackable checkpoints and inspect canonical JSON / SARIF diffs & quotas
 cow-wt checkpoint create agent-0 before-refactor --json
@@ -85,13 +85,13 @@ cow-wt diff agent-0 --format canonical-json
 cow-wt diff agent-0 --format sarif
 cow-wt quota show agent-0 --json
 
-# 5. Compute commutative wave plan and atomically merge Wave 1 with anti-TOCTOU digest pinning
-PLAN_DIGEST="$(cow-wt plan --all --json | jq -r '.report_blake3')"
+# 5. Compute commutative wave plan and atomically merge planned forks with anti-TOCTOU digest pinning
+PLAN_DIGEST="$(cow-wt plan agent-0 agent-1 --json | jq -r '.report_blake3')"
 cow-wt merge --expect-plan "${PLAN_DIGEST}" agent-0 agent-1 --json
 
 # 6. Export, verify, and apply a self-contained patch bundle across pools
-cow-wt export agent-0 --out /tmp/agent-0-bundle --json
-cow-wt bundle verify /tmp/agent-0-bundle --json
+cow-wt export agent-2 --out /tmp/agent-2-bundle --json
+cow-wt bundle verify /tmp/agent-2-bundle --json
 cow-wt discard --all
 ```
 

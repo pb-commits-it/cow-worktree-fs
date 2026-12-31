@@ -213,6 +213,11 @@ pub fn validate_symlink_chains_with_stats(
 ) -> Result<SymlinkResolutionStats, CowError> {
     let mut cache: HashMap<PathBuf, (Vec<Vec<u8>>, usize)> = HashMap::new();
     let mut stats = SymlinkResolutionStats::default();
+    let symlink_count = entries
+        .values()
+        .filter(|kind| matches!(kind, EntryKind::Symlink { .. }))
+        .count();
+    let scan_step_budget = MAX_SCAN_SYMLINK_STEPS.max(symlink_count.saturating_mul(64));
 
     for (link_path, kind) in entries {
         let EntryKind::Symlink { target } = kind else {
@@ -227,6 +232,7 @@ pub fn validate_symlink_chains_with_stats(
             &mut cache,
             &mut active,
             &mut stats,
+            scan_step_budget,
             1,
         )?;
         stats.links_checked += 1;
@@ -234,6 +240,7 @@ pub fn validate_symlink_chains_with_stats(
     Ok(stats)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_link_cached(
     origin_link: &Path,
     initial_target: &[u8],
@@ -241,6 +248,7 @@ fn resolve_link_cached(
     cache: &mut HashMap<PathBuf, (Vec<Vec<u8>>, usize)>,
     active: &mut HashSet<PathBuf>,
     stats: &mut SymlinkResolutionStats,
+    scan_step_budget: usize,
     depth: usize,
 ) -> Result<(Vec<Vec<u8>>, usize), CowError> {
     if depth > MAX_SYMLINK_HOPS {
@@ -275,12 +283,19 @@ fn resolve_link_cached(
     while let Some(part) = remaining.pop_front() {
         chain_steps += 1;
         stats.total_steps += 1;
-        if chain_steps > MAX_SYMLINK_STEPS || stats.total_steps > MAX_SCAN_SYMLINK_STEPS {
+        if chain_steps > MAX_SYMLINK_STEPS {
             active.remove(origin_link);
-            return Err(CowError::SymlinkEscape {
-                path: origin_link.to_path_buf(),
-                target: origin_str,
-            });
+            return Err(CowError::LimitExceeded(format!(
+                "symlink `{}` resolution exceeded per-chain step budget {MAX_SYMLINK_STEPS}",
+                origin_link.display()
+            )));
+        }
+        if stats.total_steps > scan_step_budget {
+            active.remove(origin_link);
+            return Err(CowError::LimitExceeded(format!(
+                "symlink scan exceeded step budget {scan_step_budget} at `{}`",
+                origin_link.display()
+            )));
         }
         if part.is_empty() || part == b"." {
             continue;
@@ -326,6 +341,7 @@ fn resolve_link_cached(
                     cache,
                     active,
                     stats,
+                    scan_step_budget,
                     depth + 1,
                 )?
             };

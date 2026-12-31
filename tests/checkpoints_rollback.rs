@@ -4,12 +4,16 @@ use cow_worktree_fs::{
 };
 use serde_json::Value;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn cow_wt_bin() -> &'static str {
@@ -456,9 +460,28 @@ fn checkpoint_rollback_crash_injection_recovers_every_journal_state_and_gcs_orph
     }
 }
 
+struct ReleaseOnDrop(PathBuf);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"release\n");
+    }
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    path.exists()
+}
+
 #[test]
 fn active_exec_lease_blocks_rollback_and_discard_with_fork_busy_until_exit_or_force() {
     let dir = TempDir::new().unwrap();
+    let sync_dir = TempDir::new().unwrap();
     fs::write(dir.path().join("a.txt"), b"v0").unwrap();
     let pool = WorkspacePool::open_or_init(dir.path(), PoolConfig::default()).unwrap();
     let f = pool.fork("busy-0").unwrap();
@@ -466,12 +489,19 @@ fn active_exec_lease_blocks_rollback_and_discard_with_fork_busy_until_exit_or_fo
     f.write_cow("a.txt", b"v1").unwrap();
     pool.checkpoint_create(&fid, "cp1").unwrap();
 
-    let marker = dir.path().join("exec-started");
+    let started = sync_dir.path().join("exec-started");
+    let release = sync_dir.path().join("exec-release");
+    let _guard1 = ReleaseOnDrop(release.clone());
     let pool_bg = pool.clone();
-    let marker_bg = marker.clone();
+    let started_bg = started.clone();
+    let release_bg = release.clone();
     let fid_bg = fid.clone();
     let exec_thread = thread::spawn(move || {
-        let cmd = format!("touch '{}' && sleep 0.6", marker_bg.display());
+        let cmd = format!(
+            "touch '{}' && i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done",
+            started_bg.display(),
+            release_bg.display()
+        );
         cow_worktree_fs::run_parallel_exec(
             &pool_bg,
             &[fid_bg],
@@ -481,14 +511,11 @@ fn active_exec_lease_blocks_rollback_and_discard_with_fork_busy_until_exit_or_fo
         )
     });
 
-    // Wait until the exec child has actually started (so the shared ForkLease is held).
-    for _ in 0..100 {
-        if marker.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(marker.exists(), "background exec did not start in time");
+    // Wait for explicit handshake proving the child process (and shared ForkLease) is live.
+    assert!(
+        wait_for_file(&started, Duration::from_secs(30)),
+        "background exec did not start in time"
+    );
 
     // Self-checkpointing (shared lease) succeeds while exec is running.
     pool.checkpoint_create(&fid, "self-cp").unwrap();
@@ -519,20 +546,32 @@ fn active_exec_lease_blocks_rollback_and_discard_with_fork_busy_until_exit_or_fo
         .output()
         .unwrap();
     assert_eq!(cli_busy.status.code(), Some(4));
+    assert!(
+        !exec_thread.is_finished(),
+        "exec thread must still hold the lease until released"
+    );
 
-    // Wait for exec to exit -> lease is released automatically -> rollback & drop now succeed!
+    // Signal child to exit -> lease is released automatically -> rollback & drop now succeed!
+    fs::write(&release, b"go\n").unwrap();
     let exec_res = exec_thread.join().unwrap().unwrap();
     assert_eq!(exec_res[0].exit_code, 0);
     pool.checkpoint_rollback(&fid, "cp1").unwrap();
     assert_eq!(pool.checkpoint_list(&fid).unwrap().len(), 1);
 
-    // Also verify `--force` overrides an active exec lease.
-    let marker2 = dir.path().join("exec-started-2");
+    // Also verify `--force` genuinely overrides a live exec lease.
+    let started2 = sync_dir.path().join("exec-started-2");
+    let release2 = sync_dir.path().join("exec-release-2");
+    let _guard2 = ReleaseOnDrop(release2.clone());
     let pool_bg2 = pool.clone();
-    let marker2_bg = marker2.clone();
+    let started2_bg = started2.clone();
+    let release2_bg = release2.clone();
     let fid_bg2 = fid.clone();
     let exec_thread2 = thread::spawn(move || {
-        let cmd = format!("touch '{}' && sleep 0.4", marker2_bg.display());
+        let cmd = format!(
+            "touch '{}' && i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done",
+            started2_bg.display(),
+            release2_bg.display()
+        );
         cow_worktree_fs::run_parallel_exec(
             &pool_bg2,
             &[fid_bg2],
@@ -541,15 +580,23 @@ fn active_exec_lease_blocks_rollback_and_discard_with_fork_busy_until_exit_or_fo
             &ExecConfig::default(),
         )
     });
-    for _ in 0..100 {
-        if marker2.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        wait_for_file(&started2, Duration::from_secs(30)),
+        "second background exec did not start in time"
+    );
+    assert!(matches!(
+        pool.checkpoint_drop(&fid, "cp1"),
+        Err(CowError::ForkBusy(_))
+    ));
     pool.checkpoint_drop_with_options(&fid, "cp1", true)
         .unwrap();
-    let _ = exec_thread2.join().unwrap();
+    assert!(
+        !exec_thread2.is_finished(),
+        "second exec must still be live when --force succeeds"
+    );
+    fs::write(&release2, b"go\n").unwrap();
+    let exec_res2 = exec_thread2.join().unwrap().unwrap();
+    assert_eq!(exec_res2[0].exit_code, 0);
 }
 
 #[test]
@@ -670,6 +717,315 @@ fn cli_checkpoint_create_list_rollback_drop_json_end_to_end() {
         .args(["--root", root, "checkpoint", "list", "ck-0", "--json"])
         .output()
         .unwrap();
+    assert!(list2.status.success());
     let list2_json: Value = serde_json::from_slice(&list2.stdout).unwrap();
     assert_eq!(list2_json.as_array().unwrap().len(), 0);
+}
+
+fn stealth_tamper_in_place(path: &Path, replacement: &[u8]) {
+    let orig_meta = fs::symlink_metadata(path).unwrap();
+    let orig_mode = orig_meta.mode() & 0o7777;
+    let atime = libc::timespec {
+        tv_sec: orig_meta.atime() as libc::time_t,
+        tv_nsec: orig_meta.atime_nsec() as libc::c_long,
+    };
+    let mtime = libc::timespec {
+        tv_sec: orig_meta.mtime() as libc::time_t,
+        tv_nsec: orig_meta.mtime_nsec() as libc::c_long,
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(replacement).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    let times = [atime, mtime];
+    // SAFETY: valid NUL-terminated path and 2-element timespec array.
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0);
+    fs::set_permissions(path, fs::Permissions::from_mode(orig_mode)).unwrap();
+}
+
+#[test]
+fn retired_inodes_tracked_across_second_merge_and_committed_recovery_rebuild() {
+    // Part A: Four forks share initial birth base; two sequential merges retire f1 then f2.
+    // Stealth-tampering f2's retired inode and discarding an unrelated fork MUST fail closed.
+    {
+        let dir = TempDir::new().unwrap();
+        for (name, body) in [
+            ("f1.txt", b"f1-base\n"),
+            ("f2.txt", b"f2-base\n"),
+            ("f3.txt", b"f3-base\n"),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            set_old_mtime(&p, 1_700_000_000);
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        let handles = pool
+            .fork_batch(&[
+                "a-0".to_string(),
+                "a-1".to_string(),
+                "a-2".to_string(),
+                "a-3".to_string(),
+            ])
+            .unwrap();
+
+        // Merge 1 retires f1.txt (base0 -> base1).
+        handles[2].write_cow("f1.txt", b"f1-new!\n").unwrap();
+        pool.merge_atomic(&[ForkId("a-2".into())]).unwrap();
+
+        // Merge 2 retires f2.txt (base1 -> base2); a-0 and a-1 still share f2.txt@base0!
+        handles[3].write_cow("f2.txt", b"f2-new!\n").unwrap();
+        pool.merge_atomic(&[ForkId("a-3".into())]).unwrap();
+
+        // Stealth-tamper the inode retired by merge 2 through a-0.
+        stealth_tamper_in_place(&handles[0].path().join("f2.txt"), b"EVIL");
+
+        let d0 = pool.diff(ForkId("a-0".into())).unwrap();
+        assert!(
+            d0.violations
+                .iter()
+                .any(|v| matches!(v, MergeConflict::HardlinkInPlaceViolation { .. })),
+            "diff(a-0) must report violation on second-merge retired inode: {:?}",
+            d0.violations
+        );
+
+        // Unrelated discard MUST fail closed instead of advancing watermarks!
+        let disc_err = pool.discard(ForkId("a-2".into())).unwrap_err();
+        assert!(
+            matches!(disc_err, CowError::HardlinkInPlaceViolation { .. }),
+            "discard(a-2) must fail closed on tampered second-merge retired inode, got {disc_err:?}"
+        );
+
+        // Sibling a-1 and planner MUST STILL detect the tamper!
+        let d1 = pool.diff(ForkId("a-1".into())).unwrap();
+        assert!(
+            d1.violations
+                .iter()
+                .any(|v| matches!(v, MergeConflict::HardlinkInPlaceViolation { .. })),
+            "diff(a-1) must keep detecting tampered second-merge retired inode: {:?}",
+            d1.violations
+        );
+        let plan = pool
+            .plan_merge(&[ForkId("a-0".into()), ForkId("a-1".into())], false)
+            .unwrap();
+        assert!(plan.clean_subset.is_empty());
+        assert!(plan
+            .tainted_forks
+            .get(&ForkId("a-1".into()))
+            .is_some_and(|kinds| kinds.contains(&ConflictKind::HardlinkInPlaceViolation)));
+    }
+
+    // Part B: Same scenario after Committed-journal recovery triggers rebuild_base_and_manifest,
+    // which replaces every inode in `.cow-wt/base/` while earlier-birth forks remain active.
+    {
+        let dir = TempDir::new().unwrap();
+        for (name, body) in [
+            ("f1.txt", b"f1-base\n"),
+            ("f2.txt", b"f2-base\n"),
+            ("f3.txt", b"f3-base\n"),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            set_old_mtime(&p, 1_700_000_000);
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg.clone()).unwrap();
+        let handles = pool
+            .fork_batch(&["b-0".to_string(), "b-1".to_string(), "b-2".to_string()])
+            .unwrap();
+
+        // Merge 1 moves base base0 -> base1 while b-0/b-1 keep birth base0.
+        handles[2].write_cow("f1.txt", b"f1-new!\n").unwrap();
+        pool.merge_atomic(&[ForkId("b-2".into())]).unwrap();
+
+        // Simulate a Committed journal left behind on disk (e.g. crash after root commit before base sync).
+        fs::write(dir.path().join("f2.txt"), b"f2-cmtd\n").unwrap();
+        let tx_dir = dir.path().join(".cow-wt/tx/tx-committed-sim");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let committed_journal = serde_json::json!({
+            "tx_id": "tx-committed-sim",
+            "state": "Committed",
+            "pre_mkdir_deletes": [],
+            "dirs_to_create": [],
+            "delete_ops": [],
+            "dirs_to_delete": [],
+            "upsert_ops": [],
+            "ops": []
+        });
+        fs::write(
+            tx_dir.join("journal.json"),
+            serde_json::to_vec_pretty(&committed_journal).unwrap(),
+        )
+        .unwrap();
+
+        // Reopening triggers Committed recovery -> full base rebuild -> MUST track all retired base0 inodes.
+        let reopened = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        stealth_tamper_in_place(&handles[0].path().join("f3.txt"), b"EVIL");
+
+        let disc_err = reopened.discard(ForkId("b-2".into())).unwrap_err();
+        assert!(
+            matches!(disc_err, CowError::HardlinkInPlaceViolation { .. }),
+            "discard after Committed base rebuild must fail closed on tampered base0 inode, got {disc_err:?}"
+        );
+        let d1 = reopened.diff(ForkId("b-1".into())).unwrap();
+        assert!(d1
+            .violations
+            .iter()
+            .any(|v| matches!(v, MergeConflict::HardlinkInPlaceViolation { .. })));
+    }
+}
+
+#[test]
+fn checkpoint_create_under_concurrent_writes_stays_immutable_and_restorable() {
+    // Part A: 1,500-file fork under continuous atomic `mv -f` replacements during checkpoint create.
+    {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        for i in 0..1500usize {
+            fs::write(
+                dir.path().join(format!("src/f{i}.txt")),
+                format!("base-content-{i:04}\n"),
+            )
+            .unwrap();
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        let fork = pool.fork("c-0").unwrap();
+        let fid = ForkId("c-0".into());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let fork_root = fork.path().to_path_buf();
+        let writer = thread::spawn(move || {
+            let mut round = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                for i in (0..1500usize).step_by(3) {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let dst = fork_root.join(format!("src/f{i}.txt"));
+                    let tmp = fork_root.join(format!("src/.tmp-f{i}-{round}"));
+                    let payload = format!("live-writer-round-{round}-file-{i:04}\n");
+                    if fs::write(&tmp, payload.as_bytes()).is_ok() {
+                        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+                        let _ = fs::rename(&tmp, &dst);
+                    }
+                }
+                round += 1;
+            }
+        });
+
+        // Give writer a brief head start so files are actively mutating mid-checkpoint.
+        thread::sleep(Duration::from_millis(15));
+        pool.checkpoint_create(&fid, "cp1").unwrap();
+        pool.checkpoint_create(&fid, "cp2").unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        // Mutate live fork files in-place (for any writable fork inode) to prove snapshot is insulated.
+        for i in 0..1500usize {
+            let p = fork.path().join(format!("src/f{i}.txt"));
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if (meta.mode() & 0o222) != 0 {
+                    fs::write(&p, b"POST-CP-CORRUPT\n").unwrap();
+                }
+            }
+        }
+
+        // Rollback to cp1 MUST succeed with zero HardlinkInPlaceViolation and zero POST-CP-CORRUPT bytes.
+        let receipt = pool.checkpoint_rollback(&fid, "cp1").unwrap();
+        assert_eq!(receipt.restored_label, "cp1");
+        for i in 0..1500usize {
+            let bytes = fs::read(fork.path().join(format!("src/f{i}.txt"))).unwrap();
+            assert_ne!(
+                bytes, b"POST-CP-CORRUPT\n",
+                "snapshot must never share a writable inode with the live fork (src/f{i}.txt)"
+            );
+        }
+    }
+
+    // Part B: Retired birth-base inodes replaced via `mv -f` concurrently during checkpoint create
+    // (exercises the fork_fd linkat + post-link fstatat verification + objects/ fallback path).
+    {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        for i in 0..300usize {
+            fs::write(
+                dir.path().join(format!("src/r{i}.txt")),
+                format!("orig-retired-{i:04}\n"),
+            )
+            .unwrap();
+        }
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+        let f0 = pool.fork("r-0").unwrap();
+        let f1 = pool.fork("r-1").unwrap();
+        let fid0 = ForkId("r-0".into());
+
+        // Retire every `src/r*.txt` inode from `.cow-wt/base/` by merging `r-1`.
+        for i in 0..300usize {
+            f1.write_cow(
+                format!("src/r{i}.txt"),
+                format!("merged-v2-{i:04}\n").as_bytes(),
+            )
+            .unwrap();
+        }
+        pool.merge_atomic(&[ForkId("r-1".into())]).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let fork_root = f0.path().to_path_buf();
+        let writer = thread::spawn(move || {
+            let mut round = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) {
+                for i in 0..300usize {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let dst = fork_root.join(format!("src/r{i}.txt"));
+                    let tmp = fork_root.join(format!("src/.tmp-r{i}-{round}"));
+                    let payload = format!("retired-concurrent-round-{round}-file-{i:04}\n");
+                    if fs::write(&tmp, payload.as_bytes()).is_ok() {
+                        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+                        let _ = fs::rename(&tmp, &dst);
+                    }
+                }
+                round += 1;
+            }
+        });
+
+        thread::sleep(Duration::from_millis(10));
+        pool.checkpoint_create(&fid0, "cp-retired").unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        for i in 0..300usize {
+            let p = f0.path().join(format!("src/r{i}.txt"));
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if (meta.mode() & 0o222) != 0 {
+                    fs::write(&p, b"POST-CP-CORRUPT\n").unwrap();
+                }
+            }
+        }
+
+        let receipt = pool.checkpoint_rollback(&fid0, "cp-retired").unwrap();
+        assert_eq!(receipt.restored_label, "cp-retired");
+        for i in 0..300usize {
+            let bytes = fs::read(f0.path().join(format!("src/r{i}.txt"))).unwrap();
+            assert_ne!(
+                bytes, b"POST-CP-CORRUPT\n",
+                "retired-inode checkpoint must never share writable fork inodes (src/r{i}.txt)"
+            );
+        }
+    }
 }

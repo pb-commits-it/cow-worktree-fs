@@ -7,7 +7,8 @@ use crate::merkle::manifest::{Manifest, META_DIR_NAME};
 use crate::CowStrategy;
 use crate::EntryKind;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
@@ -34,8 +35,10 @@ pub struct WorkspaceQuota {
     /// Maximum unique-inode logical `st_size` bytes across `forks/<id>` + `tmp/<id>`.
     #[serde(default)]
     pub max_total_bytes: Option<u64>,
-    /// Maximum unique-inode allocated `st_blocks * 512` bytes across `forks/<id>` + `tmp/<id>`
-    /// (bounds actual disk block consumption independently of sparse files).
+    /// Maximum unique-inode allocated `st_blocks * 512` bytes across `forks/<id>` + `tmp/<id>`.
+    ///
+    /// Note: on `HardlinkCow`, this counts unique inodes reachable from the fork including shared
+    /// read-only base hardlinks; pair with `max_delta_bytes` to bound fork-local CoW divergence.
     #[serde(default)]
     pub max_allocated_bytes: Option<u64>,
     /// Maximum unique-inode non-base logical bytes inside `forks/<id>` (separate from `$TMPDIR`).
@@ -277,89 +280,114 @@ pub(crate) fn measure_fork_quota(
     Ok(usage)
 }
 
+struct DfsFrame {
+    dir_fd: std::os::fd::OwnedFd,
+    rel_dir: PathBuf,
+    depth: usize,
+    pending: std::vec::IntoIter<OsString>,
+}
+
 fn walk_tree_fd(
     root_fd: BorrowedFd<'_>,
     is_tmp: bool,
     acc: &mut WalkAccum<'_>,
 ) -> Result<(), CowError> {
-    let mut queue: VecDeque<(std::os::fd::OwnedFd, PathBuf, usize)> = VecDeque::new();
     let initial = crate::confinement::open_dir_beneath_fd(root_fd, Path::new(""))?;
-    queue.push_back((initial, PathBuf::new(), 0));
-
-    while let Some((dir_fd, rel_dir, depth)) = queue.pop_front() {
-        if depth > acc.max_depth {
-            if acc.live_mode {
-                acc.early_breach = Some(QuotaBreach {
-                    resource: QuotaResource::Files,
-                    limit: acc.max_files_cap as u64,
-                    observed: acc.files.saturating_add(1) as u64,
-                });
-                return Ok(());
-            }
-            return Err(CowError::LimitExceeded(format!(
-                "directory nesting depth exceeded {}",
-                acc.max_depth
-            )));
+    let initial_names = match read_dir_fd_entries(initial.as_fd(), Path::new("")) {
+        Ok(n) => n,
+        Err(CowError::Io { source, .. })
+            if acc.live_mode && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
         }
+        Err(e) => return Err(e),
+    };
 
-        let names = match read_dir_fd_entries(dir_fd.as_fd(), &rel_dir) {
-            Ok(n) => n,
+    // Explicit depth-first stack keeps open directory FDs strictly O(depth) even on wide trees.
+    let mut stack: Vec<DfsFrame> = vec![DfsFrame {
+        dir_fd: initial,
+        rel_dir: PathBuf::new(),
+        depth: 0,
+        pending: initial_names.into_iter(),
+    }];
+
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.pending.next() else {
+            stack.pop();
+            continue;
+        };
+
+        if !is_tmp && frame.depth == 0 && name == META_DIR_NAME {
+            continue;
+        }
+        let rel = if frame.rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&name)
+        } else {
+            frame.rel_dir.join(&name)
+        };
+        let stat = match fstatat_nofollow_fd(frame.dir_fd.as_fd(), &name, &rel) {
+            Ok(s) => s,
             Err(CowError::Io { source, .. })
                 if acc.live_mode && source.kind() == std::io::ErrorKind::NotFound =>
             {
+                // Benign skip when a running agent unlinks a file concurrently mid-walk.
                 continue;
             }
             Err(e) => return Err(e),
         };
 
-        for name in names {
-            if !is_tmp && depth == 0 && name == META_DIR_NAME {
-                continue;
+        acc.files += 1;
+        if acc.files > acc.max_files_cap {
+            if acc.live_mode {
+                acc.early_breach = Some(QuotaBreach {
+                    resource: QuotaResource::Files,
+                    limit: acc.max_files_cap as u64,
+                    observed: acc.files as u64,
+                });
+                return Ok(());
             }
-            let rel = if rel_dir.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                rel_dir.join(&name)
-            };
-            let stat = match fstatat_nofollow_fd(dir_fd.as_fd(), &name, &rel) {
-                Ok(s) => s,
+            if acc.files > acc.max_files_cap.saturating_add(10_000) {
+                return Err(CowError::LimitExceeded(format!(
+                    "file count exceeded {}",
+                    acc.max_files_cap
+                )));
+            }
+        }
+
+        account_entry(&rel, stat, is_tmp, acc);
+
+        if stat.is_dir() {
+            let next_depth = frame.depth + 1;
+            if next_depth > acc.max_depth {
+                return Err(CowError::LimitExceeded(format!(
+                    "directory nesting depth exceeded {}",
+                    acc.max_depth
+                )));
+            }
+            let child_fd = match open_dir_at_fd(frame.dir_fd.as_fd(), &name, &rel) {
+                Ok(fd) => fd,
                 Err(CowError::Io { source, .. })
                     if acc.live_mode && source.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    // Benign skip when a running agent unlinks a file concurrently mid-walk.
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-
-            acc.files += 1;
-            if acc.files > acc.max_files_cap {
-                if acc.live_mode {
-                    acc.early_breach = Some(QuotaBreach {
-                        resource: QuotaResource::Files,
-                        limit: acc.max_files_cap as u64,
-                        observed: acc.files as u64,
-                    });
-                    return Ok(());
+            let child_names = match read_dir_fd_entries(child_fd.as_fd(), &rel) {
+                Ok(n) => n,
+                Err(CowError::Io { source, .. })
+                    if acc.live_mode && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
                 }
-                if acc.files > acc.max_files_cap.saturating_add(10_000) {
-                    return Err(CowError::LimitExceeded(format!(
-                        "file count exceeded {}",
-                        acc.max_files_cap
-                    )));
-                }
-            }
-
-            account_entry(&rel, stat, is_tmp, acc);
-
-            if stat.is_dir() {
-                match open_dir_at_fd(dir_fd.as_fd(), &name, &rel) {
-                    Ok(child_fd) => queue.push_back((child_fd, rel, depth + 1)),
-                    Err(CowError::Io { source, .. })
-                        if acc.live_mode && source.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
+                Err(e) => return Err(e),
+            };
+            stack.push(DfsFrame {
+                dir_fd: child_fd,
+                rel_dir: rel,
+                depth: next_depth,
+                pending: child_names.into_iter(),
+            });
         }
     }
     Ok(())

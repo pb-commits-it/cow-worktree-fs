@@ -752,6 +752,161 @@ fn cli_diff_plan_sarif_export_bundle_verify_apply_end_to_end() {
     );
 }
 
+#[test]
+fn bundle_apply_default_detects_three_way_base_drift_and_applies_disjoint_cleanly() {
+    // 1. Conflicting base drift: f-0 exports changes to x/y/w, f-1 merges competing edits to x/y/w,
+    //    then default `bundle apply` (without --strict-base) MUST exit 2 with structured conflicts
+    //    and preserve every byte of f-1's merged work.
+    {
+        let ws = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        fs::write(ws.path().join("x.txt"), b"base X\n").unwrap();
+        fs::write(ws.path().join("y.txt"), b"base Y\n").unwrap();
+        fs::write(ws.path().join("z.txt"), b"base Z\n").unwrap();
+
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(ws.path(), cfg).unwrap();
+        let f0 = pool.fork("f-0").unwrap();
+        let f1 = pool.fork("f-1").unwrap();
+
+        // f-0 edits x.txt, deletes y.txt, adds w.txt, and exports.
+        f0.write_cow("x.txt", b"A version\n").unwrap();
+        fs::remove_file(f0.path().join("y.txt")).unwrap();
+        f0.write_cow("w.txt", b"A adds W\n").unwrap();
+        let bundle_dir = out.path().join("stale-bundle");
+        pool.export_patch_bundle(&ForkId("f-0".into()), &bundle_dir, false)
+            .unwrap();
+
+        // f-1 merges competing edits to x.txt, y.txt, and w.txt.
+        f1.write_cow("x.txt", b"B version\n").unwrap();
+        f1.write_cow("y.txt", b"B edit\n").unwrap();
+        f1.write_cow("w.txt", b"B adds W\n").unwrap();
+        pool.merge_atomic(&[ForkId("f-1".into())]).unwrap();
+
+        // CLI default `cow-wt bundle apply` (no `--strict-base`) MUST exit 2 and clobber NOTHING!
+        let cli = Command::new(cow_wt_bin())
+            .args([
+                "--root",
+                ws.path().to_str().unwrap(),
+                "bundle",
+                "apply",
+                bundle_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            cli.status.code(),
+            Some(2),
+            "default bundle apply on conflicting drifted base must exit 2; stdout={} stderr={}",
+            String::from_utf8_lossy(&cli.stdout),
+            String::from_utf8_lossy(&cli.stderr)
+        );
+        assert_eq!(fs::read(ws.path().join("x.txt")).unwrap(), b"B version\n");
+        assert_eq!(fs::read(ws.path().join("y.txt")).unwrap(), b"B edit\n");
+        assert_eq!(fs::read(ws.path().join("w.txt")).unwrap(), b"B adds W\n");
+
+        // Library API returns all three structured conflict variants (ModifyModify, ModifyDelete, AddAddDivergent).
+        let err = pool
+            .apply_patch_bundle(&bundle_dir, None, false)
+            .unwrap_err();
+        let MergeError::Conflicts(conflicts) = err else {
+            panic!("expected MergeError::Conflicts, got {err:?}");
+        };
+        assert!(
+            conflicts.iter().any(|c| matches!(
+                c,
+                cow_worktree_fs::MergeConflict::ModifyModify { path, .. }
+                    if path == Path::new("x.txt")
+            )),
+            "missing ModifyModify for x.txt in {conflicts:?}"
+        );
+        assert!(
+            conflicts.iter().any(|c| matches!(
+                c,
+                cow_worktree_fs::MergeConflict::ModifyDelete { path, .. }
+                    if path == Path::new("y.txt")
+            )),
+            "missing ModifyDelete for y.txt in {conflicts:?}"
+        );
+        assert!(
+            conflicts.iter().any(|c| matches!(
+                c,
+                cow_worktree_fs::MergeConflict::AddAddDivergent { path, .. }
+                    if path == Path::new("w.txt")
+            )),
+            "missing AddAddDivergent for w.txt in {conflicts:?}"
+        );
+
+        // Legacy v1 synthetic bundle omitting per-op pre-images MUST also fail closed on drifted base.
+        let legacy_dir = out.path().join("legacy-no-preimage");
+        fs::create_dir_all(legacy_dir.join("blobs")).unwrap();
+        let h_new = hex_blake3_file(b"clobber\n");
+        let legacy_man = serde_json::json!({
+            "schema_version": "cow-wt-patch-bundle/v1",
+            "base_merkle_root": "00".repeat(32),
+            "fork_merkle_root": "11".repeat(32),
+            "include_ephemera": false,
+            "ops": [
+                {
+                    "op": "modify_regular",
+                    "path": "x.txt",
+                    "mode": 420,
+                    "canonical_mode": "100644",
+                    "size": 8,
+                    "blake3": h_new
+                }
+            ]
+        });
+        write_signed_test_bundle(&legacy_dir, &legacy_man, &[(&h_new, b"clobber\n")]);
+        assert!(matches!(
+            pool.apply_patch_bundle(&legacy_dir, None, false),
+            Err(MergeError::Backend(CowError::CorruptedMetadata(_)))
+        ));
+        assert_eq!(fs::read(ws.path().join("x.txt")).unwrap(), b"B version\n");
+    }
+
+    // 2. Disjoint base drift: f-disjoint merges an edit to z.txt only; `--strict-base` rejects
+    //    the whole-tree base mismatch (exit 1), whereas default 3-way `bundle apply` succeeds cleanly!
+    {
+        let ws = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        fs::write(ws.path().join("x.txt"), b"base X\n").unwrap();
+        fs::write(ws.path().join("y.txt"), b"base Y\n").unwrap();
+        fs::write(ws.path().join("z.txt"), b"base Z\n").unwrap();
+
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(ws.path(), cfg).unwrap();
+        let f0 = pool.fork("f-0").unwrap();
+        let f_disjoint = pool.fork("f-disjoint").unwrap();
+
+        f0.write_cow("x.txt", b"A version\n").unwrap();
+        fs::remove_file(f0.path().join("y.txt")).unwrap();
+        f0.write_cow("w.txt", b"A adds W\n").unwrap();
+        let bundle_dir = out.path().join("disjoint-bundle");
+        pool.export_patch_bundle(&ForkId("f-0".into()), &bundle_dir, false)
+            .unwrap();
+
+        f_disjoint.write_cow("z.txt", b"disjoint Z\n").unwrap();
+        pool.merge_atomic(&[ForkId("f-disjoint".into())]).unwrap();
+
+        // `--strict-base` refuses whole-tree drift.
+        assert!(matches!(
+            pool.apply_patch_bundle(&bundle_dir, None, true),
+            Err(MergeError::Backend(CowError::CorruptedMetadata(_)))
+        ));
+
+        // Default 3-way apply succeeds cleanly and preserves z.txt!
+        let receipt = pool.apply_patch_bundle(&bundle_dir, None, false).unwrap();
+        assert_eq!(receipt.files_upserted, 2);
+        assert_eq!(receipt.files_deleted, 1);
+        assert_eq!(fs::read(ws.path().join("x.txt")).unwrap(), b"A version\n");
+        assert!(!ws.path().join("y.txt").exists());
+        assert_eq!(fs::read(ws.path().join("w.txt")).unwrap(), b"A adds W\n");
+        assert_eq!(fs::read(ws.path().join("z.txt")).unwrap(), b"disjoint Z\n");
+    }
+}
+
 // --- Test helpers for crafting self-consistent synthetic bundles to probe structural rejection ---
 
 fn hex_bytes(bytes: &[u8]) -> String {

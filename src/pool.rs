@@ -395,7 +395,9 @@ impl WorkspacePool {
                 let cur_base = if recovered_committed {
                     let rebuilt = rebuild_base_and_manifest(&root, &meta_dir, selected, &cfg)?;
                     if selected == CowStrategy::HardlinkCow {
-                        record_retired_base_inodes(&mut state, &old_base, &rebuilt);
+                        record_retired_inodes_for_active_births(
+                            &meta_dir, &mut state, &old_base, &rebuilt,
+                        )?;
                         state_dirty = true;
                     }
                     rebuilt
@@ -439,6 +441,7 @@ impl WorkspacePool {
                     special_file_policy: cfg.special_file_policy,
                     enforce_same_mount: false,
                     extra_known_base_inodes: None,
+                    skip_vanished_entries: false,
                 };
                 let scan = Manifest::scan(&scan_root, &scan_cfg)?;
                 store_base_snapshot(&meta_dir, &scan.manifest)?;
@@ -546,6 +549,7 @@ impl WorkspacePool {
                 special_file_policy: self.cfg.special_file_policy,
                 enforce_same_mount: false,
                 extra_known_base_inodes: None,
+                skip_vanished_entries: false,
             };
             let live = Manifest::scan(&self.root, &scan_cfg)?.manifest;
             store_base_snapshot(&self.meta_dir, &live)?;
@@ -738,6 +742,7 @@ impl WorkspacePool {
             special_file_policy: self.cfg.special_file_policy,
             enforce_same_mount: !self.cfg.allow_submounts_in_forks,
             extra_known_base_inodes: Some(&retired_set),
+            skip_vanished_entries: false,
         };
         let scan = Manifest::scan_fd(fork_fd.as_fd(), &fork_dir, &scan_cfg)?;
         let violations = if rec.strategy == CowStrategy::HardlinkCow {
@@ -1300,6 +1305,57 @@ impl WorkspacePool {
         Ok(usage)
     }
 
+    /// Checks quota usage under an already-held `PoolLock` ONLY when a quota limit is active
+    /// for `fork` (returns `Ok(None)` in O(1) when unbounded).
+    pub(crate) fn check_quota_if_bounded_locked(
+        &self,
+        lock: &PoolLock,
+        fork: &ForkId,
+    ) -> Result<Option<QuotaUsage>, CowError> {
+        validate_fork_label(fork.as_str())?;
+        let state = self.read_state_locked(lock)?;
+        let rec = state
+            .forks
+            .get(fork.as_str())
+            .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
+        let quota = rec.quota_override.as_ref().unwrap_or(&state.default_quota);
+        if quota.is_unbounded() {
+            return Ok(None);
+        }
+        let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
+        let usage = measure_fork_quota(
+            &self.meta_dir,
+            fork.as_str(),
+            rec.strategy,
+            &birth_base,
+            rec.effective_ctime_watermark_ns(),
+            quota,
+            self.cfg.max_files,
+            self.cfg.max_depth,
+            false,
+        )?;
+        Ok(Some(usage))
+    }
+
+    /// Enforces quota limits under an already-held `PoolLock` when bounded (O(1) no-op when unbounded).
+    pub(crate) fn enforce_quota_if_bounded_locked(
+        &self,
+        lock: &PoolLock,
+        fork: &ForkId,
+    ) -> Result<(), CowError> {
+        if let Some(usage) = self.check_quota_if_bounded_locked(lock, fork)? {
+            if let Some(breach) = usage.breach {
+                return Err(CowError::QuotaExceeded {
+                    fork_id: fork.0.clone(),
+                    resource: breach.resource,
+                    limit: breach.limit,
+                    observed: breach.observed,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Plans a multi-workspace 3-way merge across `forks`, returning a commutative conflict matrix,
     /// sound Wave 1 `clean_subset` / `clean_plan`, informational Wave 2+ groupings, and a pinned
     /// anti-TOCTOU `report_blake3` digest under a shared pool lock.
@@ -1359,7 +1415,7 @@ impl WorkspacePool {
                 .forks
                 .get(fid.as_str())
                 .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
-            self.enforce_quota_locked(lock, fid)?;
+            self.enforce_quota_if_bounded_locked(lock, fid)?;
             let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
             let (diff, manifest, ext_links) =
                 self.diff_with_manifest_locked(lock, fid, include_ephemera)?;
@@ -1603,19 +1659,28 @@ impl WorkspacePool {
         base: &mut Manifest,
         tx_dir: &Path,
     ) -> Result<(), CowError> {
-        // If post-commit base sync fails (e.g. concurrent root edit changed bytes after commit),
-        // leave the Committed journal in `.cow-wt/tx/` so the next `open_or_init` rebuilds base.
-        sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, plan, base)?;
-        store_base_snapshot(&self.meta_dir, base)?;
-        if self.strategy == CowStrategy::HardlinkCow {
-            record_retired_base_inodes(state, old_base_snapshot, base);
-        }
-        let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
-        wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
-        self.advance_all_watermarks_locked(lock, state, post_ctime)?;
-        self.write_state_locked(lock, state)?;
-        // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
-        backend::remove_tree_safe(tx_dir)
+        // The workspace root commit has already succeeded; any failure while syncing base or
+        // pool metadata leaves the Committed journal in `.cow-wt/tx/` for next-open recovery and
+        // MUST surface as `PostCommitBaseSyncFailed` so callers know root mutations committed.
+        let res = (|| -> Result<(), CowError> {
+            sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, plan, base)?;
+            store_base_snapshot(&self.meta_dir, base)?;
+            if self.strategy == CowStrategy::HardlinkCow {
+                record_retired_inodes_for_active_births(
+                    &self.meta_dir,
+                    state,
+                    old_base_snapshot,
+                    base,
+                )?;
+            }
+            let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
+            wait_past_fs_tick(&self.meta_dir.join(".ctime-probe"), post_ctime)?;
+            self.advance_all_watermarks_locked(lock, state, post_ctime)?;
+            self.write_state_locked(lock, state)?;
+            // Remove Committed tx_dir ONLY after base manifest + state.json are durably persisted.
+            backend::remove_tree_safe(tx_dir)
+        })();
+        res.map_err(|err| map_post_commit_error(&self.meta_dir, err))
     }
 }
 
@@ -1877,6 +1942,7 @@ fn rebuild_base_and_manifest(
         special_file_policy: cfg.special_file_policy,
         enforce_same_mount: false,
         extra_known_base_inodes: None,
+        skip_vanished_entries: false,
     };
     let scan = Manifest::scan(&scan_root, &scan_cfg)?;
     store_base_snapshot(meta_dir, &scan.manifest)?;
@@ -1932,16 +1998,59 @@ fn check_retired_inode_in_tree(
     Ok(())
 }
 
-fn record_retired_base_inodes(state: &mut PoolState, old_base: &Manifest, new_base: &Manifest) {
-    let old_birth_hex = hex_root(&old_base.merkle_root);
-    let has_holder = state
+fn map_post_commit_error(default_path: &Path, err: CowError) -> CowError {
+    match err {
+        e @ CowError::PostCommitBaseSyncFailed { .. } => e,
+        CowError::Io { path, source } => CowError::PostCommitBaseSyncFailed {
+            path,
+            reason: source.to_string(),
+        },
+        other => CowError::PostCommitBaseSyncFailed {
+            path: default_path.to_path_buf(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+fn record_retired_inodes_for_active_births(
+    meta_dir: &Path,
+    state: &mut PoolState,
+    old_base: &Manifest,
+    new_base: &Manifest,
+) -> Result<(), CowError> {
+    let active_births: BTreeSet<String> = state
         .forks
         .values()
-        .any(|f| f.birth_merkle_root == old_birth_hex);
-    if !has_holder {
-        return;
+        .filter(|f| !f.birth_merkle_root.is_empty())
+        .map(|f| f.birth_merkle_root.clone())
+        .collect();
+    if active_births.is_empty() {
+        prune_unreferenced_retired_inodes(state);
+        return Ok(());
     }
-    for (rel, old_meta) in &old_base.entries {
+    let old_base_hex = hex_root(&old_base.merkle_root);
+    for birth_hex in active_births {
+        let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
+        let birth_manifest = if p.is_file() {
+            read_json(&p)?
+        } else if birth_hex == old_base_hex {
+            old_base.clone()
+        } else {
+            continue;
+        };
+        record_retired_inodes_from_manifest(state, &birth_hex, &birth_manifest, new_base);
+    }
+    prune_unreferenced_retired_inodes(state);
+    Ok(())
+}
+
+fn record_retired_inodes_from_manifest(
+    state: &mut PoolState,
+    birth_hex: &str,
+    birth_manifest: &Manifest,
+    new_base: &Manifest,
+) {
+    for (rel, old_meta) in &birth_manifest.entries {
         if !matches!(old_meta.kind, EntryKind::Regular { .. }) {
             continue;
         }
@@ -1952,11 +2061,14 @@ fn record_retired_base_inodes(state: &mut PoolState, old_base: &Manifest, new_ba
         });
         if !still_live_same_inode {
             let already = state.retired_base_inodes.iter().any(|r| {
-                r.birth_merkle_root == old_birth_hex && r.path == *rel && r.ino == old_meta.ino
+                r.birth_merkle_root == birth_hex
+                    && r.path == *rel
+                    && r.ino == old_meta.ino
+                    && (r.dev == 0 || old_meta.dev == 0 || r.dev == old_meta.dev)
             });
             if !already {
                 state.retired_base_inodes.push(RetiredBaseInode {
-                    birth_merkle_root: old_birth_hex.clone(),
+                    birth_merkle_root: birth_hex.to_string(),
                     path: rel.clone(),
                     dev: old_meta.dev,
                     ino: old_meta.ino,
@@ -1989,25 +2101,16 @@ fn upgrade_v01_state(
     if state.base_ctime_watermark_ns == 0 {
         state.base_ctime_watermark_ns = state.last_link_ctime_ns;
     }
-    let mut births: BTreeSet<String> = BTreeSet::new();
     for rec in state.forks.values_mut() {
         if rec.ctime_watermark_ns == 0 {
             rec.ctime_watermark_ns = rec.created_end_ctime_ns.max(state.last_link_ctime_ns);
         }
-        if !rec.birth_merkle_root.is_empty() {
-            births.insert(rec.birth_merkle_root.clone());
-        }
     }
     if state.strategy == CowStrategy::HardlinkCow {
-        for birth_hex in births {
-            let p = meta_dir.join("bases").join(format!("{birth_hex}.json"));
-            if p.is_file() {
-                let birth_manifest: Manifest = read_json(&p)?;
-                record_retired_base_inodes(state, &birth_manifest, cur_base);
-            }
-        }
+        record_retired_inodes_for_active_births(meta_dir, state, cur_base, cur_base)?;
+    } else {
+        prune_unreferenced_retired_inodes(state);
     }
-    prune_unreferenced_retired_inodes(state);
     Ok(())
 }
 

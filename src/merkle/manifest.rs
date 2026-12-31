@@ -53,6 +53,9 @@ pub struct ScanConfig<'a> {
     /// Additional known birth-base `(dev, ino)` pairs (e.g. retired base inodes) that must not
     /// be classified as external hardlinks under `HardlinkCow`.
     pub extra_known_base_inodes: Option<&'a BTreeSet<(u64, u64)>>,
+    /// When `true`, tolerate concurrent `ENOENT` on fleeting files (e.g. atomic temp+rename)
+    /// during live self-checkpoint scans.
+    pub skip_vanished_entries: bool,
 }
 
 impl Default for ScanConfig<'_> {
@@ -67,6 +70,7 @@ impl Default for ScanConfig<'_> {
             special_file_policy: SpecialFilePolicy::Reject,
             enforce_same_mount: false,
             extra_known_base_inodes: None,
+            skip_vanished_entries: false,
         }
     }
 }
@@ -254,7 +258,7 @@ impl Manifest {
             .fork_start_floor_ns
             .map(|t| t.saturating_sub(RACY_MTIME_MARGIN_NS));
 
-        let computed: Result<Vec<ScannedRow>, CowError> = pending
+        let computed: Result<Vec<Option<ScannedRow>>, CowError> = pending
             .into_par_iter()
             .map(|item| {
                 let is_regular = matches!(item.kind, EntryKind::Regular { .. });
@@ -275,18 +279,28 @@ impl Manifest {
                             ) {
                                 (prev.blake3, false, true)
                             } else {
-                                (
-                                    hash_regular_file_beneath_fd(root_fd, &item.rel)?,
-                                    true,
-                                    false,
-                                )
+                                match hash_regular_file_beneath_fd(root_fd, &item.rel) {
+                                    Ok(h) => (h, true, false),
+                                    Err(CowError::Io { source, .. })
+                                        if cfg.skip_vanished_entries
+                                            && source.kind() == std::io::ErrorKind::NotFound =>
+                                    {
+                                        return Ok(None);
+                                    }
+                                    Err(e) => return Err(e),
+                                }
                             }
                         } else {
-                            (
-                                hash_regular_file_beneath_fd(root_fd, &item.rel)?,
-                                true,
-                                false,
-                            )
+                            match hash_regular_file_beneath_fd(root_fd, &item.rel) {
+                                Ok(h) => (h, true, false),
+                                Err(CowError::Io { source, .. })
+                                    if cfg.skip_vanished_entries
+                                        && source.kind() == std::io::ErrorKind::NotFound =>
+                                {
+                                    return Ok(None);
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
                 };
@@ -300,13 +314,13 @@ impl Manifest {
                     mode: item.mode & 0o777,
                     blake3: hash,
                 };
-                Ok(ScannedRow {
+                Ok(Some(ScannedRow {
                     rel: item.rel,
                     meta,
                     rehashed: is_regular && rehashed,
                     cache_hit: is_regular && cache_hit,
                     writable: is_writable,
-                })
+                }))
             })
             .collect();
 
@@ -316,7 +330,7 @@ impl Manifest {
         let mut files_rehashed = 0usize;
         let mut cache_hits = 0usize;
         let mut writable_regulars = BTreeSet::new();
-        for row in rows {
+        for row in rows.into_iter().flatten() {
             if matches!(row.meta.kind, EntryKind::Regular { .. }) {
                 files_scanned += 1;
             }
@@ -330,6 +344,9 @@ impl Manifest {
                 writable_regulars.insert(row.rel.clone());
             }
             entries.insert(row.rel, row.meta);
+        }
+        if cfg.skip_vanished_entries {
+            external_hardlinks.retain(|f| entries.contains_key(&f.path));
         }
         let kind_map: BTreeMap<PathBuf, EntryKind> = entries
             .iter()
@@ -400,7 +417,15 @@ fn collect_entries_fd(
             cfg.max_depth
         )));
     }
-    let names = read_dir_fd_entries(dir_fd, rel_dir)?;
+    let names = match read_dir_fd_entries(dir_fd, rel_dir) {
+        Ok(n) => n,
+        Err(CowError::Io { source, .. })
+            if cfg.skip_vanished_entries && source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     for name in names {
         if depth == 0 && name == META_DIR_NAME {
             continue;
@@ -416,7 +441,15 @@ fn collect_entries_fd(
         } else {
             rel_dir.join(&name)
         };
-        let stat = fstatat_nofollow_fd(dir_fd, &name, &rel)?;
+        let stat = match fstatat_nofollow_fd(dir_fd, &name, &rel) {
+            Ok(s) => s,
+            Err(CowError::Io { source, .. })
+                if cfg.skip_vanished_entries && source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if cfg.enforce_same_mount && stat.dev != root_dev {
             return Err(CowError::ConfinementViolation {
                 path: rel,
@@ -427,7 +460,16 @@ fn collect_entries_fd(
             });
         }
         if stat.is_dir() {
-            let child_fd = open_dir_at_fd(dir_fd, &name, &rel)?;
+            let child_fd = match open_dir_at_fd(dir_fd, &name, &rel) {
+                Ok(fd) => fd,
+                Err(CowError::Io { source, .. })
+                    if cfg.skip_vanished_entries
+                        && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let child_stat = fstat_fd(child_fd.as_fd(), &rel)?;
             if cfg.enforce_same_mount && child_stat.dev != root_dev {
                 return Err(CowError::ConfinementViolation {
@@ -465,7 +507,16 @@ fn collect_entries_fd(
                 mode: stat.mode,
             });
         } else if stat.is_symlink() {
-            let target_bytes = readlinkat_fd(dir_fd, &name, &rel)?;
+            let target_bytes = match readlinkat_fd(dir_fd, &name, &rel) {
+                Ok(b) => b,
+                Err(CowError::Io { source, .. })
+                    if cfg.skip_vanished_entries
+                        && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             validate_symlink_target(&rel, &target_bytes)?;
             let bytes = BString::from(target_bytes);
             out.push(PendingEntry {
