@@ -1,15 +1,18 @@
-use crate::confinement::{open_regular_beneath, validate_symlink_chains, validate_symlink_target};
+use crate::confinement::{
+    fstat_fd, fstatat_nofollow_fd, open_dir_at_fd, open_dir_root_nofollow, open_regular_beneath,
+    open_regular_beneath_fd, read_dir_fd_entries, readlinkat_fd, validate_symlink_chains,
+    validate_symlink_target,
+};
 use crate::error::{CowError, SpecialFilePolicy};
-use crate::sys::{classify_special_mode, metadata_timestamps_ns, RACY_MTIME_MARGIN_NS};
+use crate::sys::{classify_special_mode, RACY_MTIME_MARGIN_NS};
 use crate::{CowStrategy, EntryKind, EntryMeta};
 use bstr::BString;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Reserved workspace metadata directory excluded from manifests and forks.
@@ -22,6 +25,20 @@ pub struct Manifest {
     pub merkle_root: [u8; 32],
 }
 
+/// Non-base regular file inside a fork whose inode link count exceeds its in-fork links.
+///
+/// External hardlinks indicate links to files outside the fork (such as `.cow-wt/state.json`,
+/// sibling forks, or package-manager global stores). Ephemera paths are filtered before merge,
+/// checkpoint, or export enforcement according to `ExternalHardlinkPolicy`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalHardlinkFinding {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub in_fork_links: u64,
+}
+
 /// Configuration for scanning a directory tree into a stat-cached `Manifest`.
 pub struct ScanConfig<'a> {
     pub previous: Option<&'a Manifest>,
@@ -31,6 +48,11 @@ pub struct ScanConfig<'a> {
     pub max_files: usize,
     pub max_depth: usize,
     pub special_file_policy: SpecialFilePolicy,
+    /// When `true`, reject any entry whose `st_dev` differs from the scanned root's `st_dev`.
+    pub enforce_same_mount: bool,
+    /// Additional known birth-base `(dev, ino)` pairs (e.g. retired base inodes) that must not
+    /// be classified as external hardlinks under `HardlinkCow`.
+    pub extra_known_base_inodes: Option<&'a BTreeSet<(u64, u64)>>,
 }
 
 impl Default for ScanConfig<'_> {
@@ -43,11 +65,13 @@ impl Default for ScanConfig<'_> {
             max_files: 500_000,
             max_depth: 128,
             special_file_policy: SpecialFilePolicy::Reject,
+            enforce_same_mount: false,
+            extra_known_base_inodes: None,
         }
     }
 }
 
-/// Result of a manifest scan including stat-cache hit accounting.
+/// Result of a manifest scan including stat-cache hit accounting and external-hardlink findings.
 #[derive(Clone, Debug)]
 pub struct ScanOutput {
     pub manifest: Manifest,
@@ -55,6 +79,7 @@ pub struct ScanOutput {
     pub files_rehashed: usize,
     pub cache_hits: usize,
     pub writable_regulars: BTreeSet<PathBuf>,
+    pub external_hardlinks: Vec<ExternalHardlinkFinding>,
 }
 
 struct PendingEntry {
@@ -63,18 +88,36 @@ struct PendingEntry {
     size: u64,
     mtime_ns: i128,
     ctime_ns: i128,
+    dev: u64,
     ino: u64,
+    nlink: u64,
     mode: u32,
+}
+
+/// Computes a domain-separated BLAKE3 digest for a confined regular file beneath `root_fd`.
+pub fn hash_regular_file_beneath_fd(
+    root_fd: BorrowedFd<'_>,
+    rel: &Path,
+) -> Result<[u8; 32], CowError> {
+    let mut file = open_regular_beneath_fd(root_fd, rel)?;
+    hash_open_regular_file(&mut file, rel)
 }
 
 /// Computes a domain-separated BLAKE3 digest for a confined regular file beneath `root`.
 pub fn hash_regular_file_beneath(root: &Path, rel: &Path) -> Result<[u8; 32], CowError> {
     let mut file = open_regular_beneath(root, rel)?;
+    hash_open_regular_file(&mut file, rel)
+}
+
+pub(crate) fn hash_open_regular_file<R: Read>(
+    reader: &mut R,
+    ctx: &Path,
+) -> Result<[u8; 32], CowError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"file\0");
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| CowError::io(rel, e))?;
+        let n = reader.read(&mut buf).map_err(|e| CowError::io(ctx, e))?;
         if n == 0 {
             break;
         }
@@ -131,10 +174,81 @@ struct ScannedRow {
 }
 
 impl Manifest {
-    /// Scans `root` recursively into a stat-cached `Manifest` using parallel BLAKE3 hashing.
+    /// Scans `root` recursively via held directory descriptors into a stat-cached `Manifest`.
     pub fn scan(root: &Path, cfg: &ScanConfig<'_>) -> Result<ScanOutput, CowError> {
+        let root_fd = open_dir_root_nofollow(root)?;
+        Self::scan_fd(root_fd.as_fd(), root, cfg)
+    }
+
+    /// Scans an already-opened directory root descriptor into a stat-cached `Manifest`.
+    pub fn scan_fd(
+        root_fd: BorrowedFd<'_>,
+        ctx: &Path,
+        cfg: &ScanConfig<'_>,
+    ) -> Result<ScanOutput, CowError> {
+        let root_stat = fstat_fd(root_fd, ctx)?;
         let mut pending = Vec::new();
-        collect_entries(root, Path::new(""), 0, cfg, &mut pending)?;
+        collect_entries_fd(root_fd, Path::new(""), root_stat.dev, 0, cfg, &mut pending)?;
+
+        // Count in-fork regular links per (dev, ino) to classify external hardlinks accurately.
+        // An entry is external only when its inode is NOT a birth-base inode (live or retired)
+        // AND `st_nlink` exceeds the number of links to that inode inside the scanned tree.
+        let mut in_tree_counts: HashMap<(u64, u64), u64> = HashMap::new();
+        for item in &pending {
+            if matches!(item.kind, EntryKind::Regular { .. }) {
+                *in_tree_counts.entry((item.dev, item.ino)).or_insert(0) += 1;
+            }
+        }
+
+        let mut known_base_dev_ino: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut known_base_legacy_ino: BTreeSet<u64> = BTreeSet::new();
+        if cfg.strategy == CowStrategy::HardlinkCow {
+            if let Some(prev) = cfg.previous {
+                for meta in prev.entries.values() {
+                    if matches!(meta.kind, EntryKind::Regular { .. }) {
+                        if meta.dev != 0 {
+                            known_base_dev_ino.insert((meta.dev, meta.ino));
+                        } else {
+                            known_base_legacy_ino.insert(meta.ino);
+                        }
+                    }
+                }
+            }
+            if let Some(extra) = cfg.extra_known_base_inodes {
+                for &pair in extra {
+                    if pair.0 != 0 {
+                        known_base_dev_ino.insert(pair);
+                    } else {
+                        known_base_legacy_ino.insert(pair.1);
+                    }
+                }
+            }
+        }
+
+        let mut external_hardlinks = Vec::new();
+        for item in &pending {
+            if !matches!(item.kind, EntryKind::Regular { .. }) {
+                continue;
+            }
+            let in_fork_links = in_tree_counts
+                .get(&(item.dev, item.ino))
+                .copied()
+                .unwrap_or(1);
+            if item.nlink > in_fork_links {
+                let is_known_base = known_base_dev_ino.contains(&(item.dev, item.ino))
+                    || known_base_legacy_ino.contains(&item.ino);
+                if !is_known_base {
+                    external_hardlinks.push(ExternalHardlinkFinding {
+                        path: item.rel.clone(),
+                        dev: item.dev,
+                        ino: item.ino,
+                        nlink: item.nlink,
+                        in_fork_links,
+                    });
+                }
+            }
+        }
+        external_hardlinks.sort_by(|a, b| a.path.cmp(&b.path));
 
         let racy_floor = cfg
             .fork_start_floor_ns
@@ -161,10 +275,18 @@ impl Manifest {
                             ) {
                                 (prev.blake3, false, true)
                             } else {
-                                (hash_regular_file_beneath(root, &item.rel)?, true, false)
+                                (
+                                    hash_regular_file_beneath_fd(root_fd, &item.rel)?,
+                                    true,
+                                    false,
+                                )
                             }
                         } else {
-                            (hash_regular_file_beneath(root, &item.rel)?, true, false)
+                            (
+                                hash_regular_file_beneath_fd(root_fd, &item.rel)?,
+                                true,
+                                false,
+                            )
                         }
                     }
                 };
@@ -173,6 +295,7 @@ impl Manifest {
                     size: item.size,
                     mtime_ns: item.mtime_ns,
                     ctime_ns: item.ctime_ns,
+                    dev: item.dev,
                     ino: item.ino,
                     mode: item.mode & 0o777,
                     blake3: hash,
@@ -223,6 +346,7 @@ impl Manifest {
             files_rehashed,
             cache_hits,
             writable_regulars,
+            external_hardlinks,
         })
     }
 }
@@ -235,6 +359,9 @@ fn can_use_stat_cache(
     fork_end_ctime_ns: Option<i128>,
 ) -> bool {
     if prev.kind != cur.kind || prev.size != cur.size || prev.mtime_ns != cur.mtime_ns {
+        return false;
+    }
+    if prev.dev != 0 && prev.dev != cur.dev {
         return false;
     }
     if let Some(floor) = racy_floor_ns {
@@ -259,9 +386,10 @@ fn can_use_stat_cache(
     }
 }
 
-fn collect_entries(
-    root: &Path,
+fn collect_entries_fd(
+    dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
+    root_dev: u64,
     depth: usize,
     cfg: &ScanConfig<'_>,
     out: &mut Vec<PendingEntry>,
@@ -272,15 +400,8 @@ fn collect_entries(
             cfg.max_depth
         )));
     }
-    let abs_dir = if rel_dir.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel_dir)
-    };
-    let read_dir = fs::read_dir(&abs_dir).map_err(|e| CowError::io(&abs_dir, e))?;
-    for entry_res in read_dir {
-        let entry = entry_res.map_err(|e| CowError::io(&abs_dir, e))?;
-        let name = entry.file_name();
+    let names = read_dir_fd_entries(dir_fd, rel_dir)?;
+    for name in names {
         if depth == 0 && name == META_DIR_NAME {
             continue;
         }
@@ -295,54 +416,75 @@ fn collect_entries(
         } else {
             rel_dir.join(&name)
         };
-        let abs = abs_dir.join(&name);
-        let meta = fs::symlink_metadata(&abs).map_err(|e| CowError::io(&abs, e))?;
-        let (mtime_ns, ctime_ns) = metadata_timestamps_ns(&meta);
-        let mode = meta.mode();
-        let ftype = meta.file_type();
-        if ftype.is_dir() {
+        let stat = fstatat_nofollow_fd(dir_fd, &name, &rel)?;
+        if cfg.enforce_same_mount && stat.dev != root_dev {
+            return Err(CowError::ConfinementViolation {
+                path: rel,
+                reason: format!(
+                    "submount boundary crossing inside fork (dev {} != root dev {})",
+                    stat.dev, root_dev
+                ),
+            });
+        }
+        if stat.is_dir() {
+            let child_fd = open_dir_at_fd(dir_fd, &name, &rel)?;
+            let child_stat = fstat_fd(child_fd.as_fd(), &rel)?;
+            if cfg.enforce_same_mount && child_stat.dev != root_dev {
+                return Err(CowError::ConfinementViolation {
+                    path: rel,
+                    reason: format!(
+                        "submount boundary crossing inside fork (dev {} != root dev {})",
+                        child_stat.dev, root_dev
+                    ),
+                });
+            }
             out.push(PendingEntry {
                 rel: rel.clone(),
                 kind: EntryKind::Dir,
                 size: 0,
-                mtime_ns,
-                ctime_ns,
-                ino: meta.ino(),
-                mode,
+                mtime_ns: child_stat.mtime_ns,
+                ctime_ns: child_stat.ctime_ns,
+                dev: child_stat.dev,
+                ino: child_stat.ino,
+                nlink: child_stat.nlink,
+                mode: child_stat.mode,
             });
-            collect_entries(root, &rel, depth + 1, cfg, out)?;
-        } else if ftype.is_file() {
+            collect_entries_fd(child_fd.as_fd(), &rel, root_dev, depth + 1, cfg, out)?;
+        } else if stat.is_regular() {
             out.push(PendingEntry {
                 rel,
                 kind: EntryKind::Regular {
-                    exec: (mode & 0o111) != 0,
+                    exec: stat.is_exec(),
                 },
-                size: meta.size(),
-                mtime_ns,
-                ctime_ns,
-                ino: meta.ino(),
-                mode,
+                size: stat.size,
+                mtime_ns: stat.mtime_ns,
+                ctime_ns: stat.ctime_ns,
+                dev: stat.dev,
+                ino: stat.ino,
+                nlink: stat.nlink,
+                mode: stat.mode,
             });
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&abs).map_err(|e| CowError::io(&abs, e))?;
-            let target_bytes = target.as_os_str().as_bytes();
-            validate_symlink_target(&rel, target_bytes)?;
-            let bytes = BString::from(target_bytes.to_vec());
+        } else if stat.is_symlink() {
+            let target_bytes = readlinkat_fd(dir_fd, &name, &rel)?;
+            validate_symlink_target(&rel, &target_bytes)?;
+            let bytes = BString::from(target_bytes);
             out.push(PendingEntry {
                 rel,
                 kind: EntryKind::Symlink { target: bytes },
-                size: meta.size(),
-                mtime_ns,
-                ctime_ns,
-                ino: meta.ino(),
-                mode,
+                size: stat.size,
+                mtime_ns: stat.mtime_ns,
+                ctime_ns: stat.ctime_ns,
+                dev: stat.dev,
+                ino: stat.ino,
+                nlink: stat.nlink,
+                mode: stat.mode,
             });
         } else {
             match cfg.special_file_policy {
                 SpecialFilePolicy::Reject => {
                     return Err(CowError::UnsupportedSpecialFile {
                         path: rel,
-                        kind: classify_special_mode(mode),
+                        kind: classify_special_mode(stat.mode),
                     });
                 }
                 SpecialFilePolicy::Skip => {}

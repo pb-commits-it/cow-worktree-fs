@@ -2,15 +2,16 @@ pub mod apfs;
 pub mod ficlone;
 pub mod hardlink;
 
+use crate::confinement::{open_dir_at_fd, open_dir_root_nofollow, read_dir_fd_entries};
 use crate::error::{CowError, SpecialFilePolicy};
-use crate::sys::{fchmod_dir_fd, os_to_cstring, sync_dir_path};
+use crate::sys::{fchmod_dir_fd, sync_dir_path};
 use crate::CowStrategy;
-use std::ffi::CStr;
 use std::fs;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Probes the highest-performing native Copy-on-Write strategy supported in `probe_dir`.
 pub fn probe_strategy(probe_dir: &Path) -> CowStrategy {
@@ -74,15 +75,7 @@ pub fn remove_tree_safe(root: &Path) -> Result<(), CowError> {
 }
 
 fn relax_readonly_dirs_fd(root: &Path) -> Result<(), CowError> {
-    let croot = os_to_cstring(root.as_os_str(), root)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: `croot` is a valid NUL-terminated path.
-    let raw = unsafe { libc::open(croot.as_ptr(), flags) };
-    if raw < 0 {
-        return Err(CowError::io(root, std::io::Error::last_os_error()));
-    }
-    // SAFETY: `raw` is a newly opened directory descriptor.
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let dir_fd = open_dir_root_nofollow(root)?;
     relax_dir_fd_recursive(dir_fd, root, 0)
 }
 
@@ -91,53 +84,14 @@ fn relax_dir_fd_recursive(dir_fd: OwnedFd, ctx: &Path, depth: usize) -> Result<(
         return Ok(());
     }
     let _ = fchmod_dir_fd(&dir_fd, 0o700, ctx);
-    // Duplicate fd because `fdopendir` takes ownership of the descriptor it receives.
-    // SAFETY: `dir_fd` is a valid open directory fd.
-    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return Err(CowError::io(ctx, std::io::Error::last_os_error()));
-    }
-    // SAFETY: `dup_fd` is exclusively owned by `fdopendir` and closed by `closedir`.
-    let dirp = unsafe { libc::fdopendir(dup_fd) };
-    if dirp.is_null() {
-        // SAFETY: `dup_fd` was not consumed on failure.
-        unsafe { libc::close(dup_fd) };
-        return Err(CowError::io(ctx, std::io::Error::last_os_error()));
-    }
-    let mut subdirs: Vec<std::ffi::CString> = Vec::new();
-    loop {
-        // SAFETY: `dirp` is a live `DIR*` handle from `fdopendir`.
-        let ent = unsafe { libc::readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        // SAFETY: `d_name` is a NUL-terminated string inside `dirent`.
-        let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
-        let bytes = cname.to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        if let Ok(owned) = std::ffi::CString::new(bytes) {
-            subdirs.push(owned);
-        }
-    }
-    // SAFETY: `dirp` was returned by `fdopendir` and is closed exactly once.
-    unsafe { libc::closedir(dirp) };
-
-    for cname in subdirs {
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        // SAFETY: `dir_fd` is open and `cname` is NUL-terminated; `O_NOFOLLOW | O_DIRECTORY` skips symlinks/files.
-        let child_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), cname.as_ptr(), flags) };
-        if child_raw >= 0 {
-            // SAFETY: `child_raw` is a newly opened directory descriptor.
-            let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+    let entries = read_dir_fd_entries(dir_fd.as_fd(), ctx)?;
+    for name in entries {
+        if let Ok(child_fd) = open_dir_at_fd(dir_fd.as_fd(), &name, ctx) {
             relax_dir_fd_recursive(child_fd, ctx, depth + 1)?;
         }
     }
     Ok(())
 }
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

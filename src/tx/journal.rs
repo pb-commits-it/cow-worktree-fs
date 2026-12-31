@@ -1,18 +1,21 @@
 use crate::backend;
-use crate::confinement::{open_dir_beneath_fd, open_dir_root, validate_relative_path};
+use crate::confinement::{
+    fstatat_nofollow_fd, mkdir_p_beneath_fd, open_dir_at_fd, open_dir_beneath_fd,
+    open_dir_root_nofollow, open_file_read_at_fd, read_dir_fd_entries, renameat_fd, unlinkat_fd,
+    validate_relative_path,
+};
 use crate::error::CowError;
 use crate::merkle::merge3::MergePlan;
-use crate::sys::sync_dir_path;
+use crate::sys::sync_dir_fd;
 use crate::tx::stage::{
-    persist_journal, renameat_fd, stage_transaction, unlinkat_fd, FileOpRecord, JournalRecord,
-    JournalState,
+    persist_journal, stage_transaction, FileOpRecord, JournalRecord, JournalState,
 };
 use crate::{ForkId, MergeConflict};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::fs;
-use std::os::fd::AsFd;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -105,30 +108,31 @@ fn apply_record(
     record: &JournalRecord,
     fault: FaultMode,
 ) -> Result<(), (CowError, bool)> {
-    let root_fd = open_dir_root(root).map_err(|e| (e, false))?;
-    let stage_fd = open_dir_root(&tx_dir.join("stage")).map_err(|e| (e, false))?;
-    let backup_fd = open_dir_root(&tx_dir.join("backup")).map_err(|e| (e, false))?;
+    let root_fd = open_dir_root_nofollow(root).map_err(|e| (e, false))?;
+    let stage_fd = open_dir_root_nofollow(&tx_dir.join("stage")).map_err(|e| (e, false))?;
+    let backup_fd = open_dir_root_nofollow(&tx_dir.join("backup")).map_err(|e| (e, false))?;
 
     for op in &record.pre_mkdir_deletes {
-        if op.had_original && fs::symlink_metadata(root.join(&op.rel_path)).is_ok() {
+        if op.had_original {
             let (parent_rel, leaf) = split_parent_leaf(&op.rel_path).map_err(|e| (e, false))?;
             let parent_fd =
                 open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
-            let backup_name = OsString::from(format!("op-{}", op.index));
-            renameat_fd(
-                parent_fd.as_fd(),
-                leaf,
-                backup_fd.as_fd(),
-                &backup_name,
-                &op.rel_path,
-            )
-            .map_err(|e| (e, false))?;
+            if fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path).is_ok() {
+                let backup_name = OsString::from(format!("op-{}", op.index));
+                renameat_fd(
+                    parent_fd.as_fd(),
+                    leaf,
+                    backup_fd.as_fd(),
+                    &backup_name,
+                    &op.rel_path,
+                )
+                .map_err(|e| (e, false))?;
+            }
         }
     }
 
     for rel_dir in &record.dirs_to_create {
-        let abs = root.join(rel_dir);
-        fs::create_dir_all(&abs).map_err(|e| (CowError::io(&abs, e), false))?;
+        mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755).map_err(|e| (e, false))?;
     }
 
     for (step, op) in record.file_ops.iter().enumerate() {
@@ -152,7 +156,7 @@ fn apply_record(
         let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
         let op_name = OsString::from(format!("op-{}", op.index));
 
-        if op.had_original && fs::symlink_metadata(root.join(&op.rel_path)).is_ok() {
+        if op.had_original && fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path).is_ok() {
             renameat_fd(
                 parent_fd.as_fd(),
                 leaf,
@@ -177,9 +181,11 @@ fn apply_record(
     for rel_dir in &record.dirs_to_delete {
         let (parent_rel, leaf) = split_parent_leaf(rel_dir).map_err(|e| (e, false))?;
         let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel).map_err(|e| (e, false))?;
-        if root.join(rel_dir).is_dir() {
-            unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir)
-                .map_err(|e| (e, false))?;
+        if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
+            if stat.is_dir() {
+                unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir)
+                    .map_err(|e| (e, false))?;
+            }
         }
     }
     Ok(())
@@ -192,68 +198,59 @@ pub(crate) fn rollback_journal(
     record: &JournalRecord,
 ) -> Result<(), CowError> {
     validate_record_paths(record)?;
-    let root_fd = open_dir_root(root)?;
-    let stage_dir = tx_dir.join("stage");
-    let backup_dir = tx_dir.join("backup");
-    let backup_fd = open_dir_root(&backup_dir)?;
+    let root_fd = open_dir_root_nofollow(root)?;
+    let stage_fd = open_dir_root_nofollow(&tx_dir.join("stage"))?;
+    let backup_fd = open_dir_root_nofollow(&tx_dir.join("backup"))?;
 
     for rel_dir in record.dirs_to_delete.iter().rev() {
-        let abs = root.join(rel_dir);
-        if !abs.exists() {
-            fs::create_dir_all(&abs).map_err(|e| CowError::io(&abs, e))?;
-        }
+        let _ = mkdir_p_beneath_fd(root_fd.as_fd(), rel_dir, 0o755)?;
     }
 
     for op in record.file_ops.iter().rev() {
-        restore_file_op(root, &root_fd, &stage_dir, &backup_dir, &backup_fd, op)?;
+        restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
     }
 
     for rel_dir in record.dirs_to_create.iter().rev() {
-        let abs = root.join(rel_dir);
-        if abs.is_dir() {
-            let _ = fs::remove_dir(&abs);
+        let (parent_rel, leaf) = split_parent_leaf(rel_dir)?;
+        if let Ok(parent_fd) = open_dir_beneath_fd(root_fd.as_fd(), parent_rel) {
+            if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel_dir) {
+                if stat.is_dir() {
+                    let _ = unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel_dir);
+                }
+            }
         }
     }
 
     for op in record.pre_mkdir_deletes.iter().rev() {
-        restore_file_op(root, &root_fd, &stage_dir, &backup_dir, &backup_fd, op)?;
+        restore_file_op_fd(root_fd.as_fd(), stage_fd.as_fd(), backup_fd.as_fd(), op)?;
     }
     sync_touched_parents(root, record)
 }
 
-fn restore_file_op(
-    root: &Path,
-    root_fd: &std::os::fd::OwnedFd,
-    stage_dir: &Path,
-    backup_dir: &Path,
-    backup_fd: &std::os::fd::OwnedFd,
+fn restore_file_op_fd(
+    root_fd: BorrowedFd<'_>,
+    stage_fd: BorrowedFd<'_>,
+    backup_fd: BorrowedFd<'_>,
     op: &FileOpRecord,
 ) -> Result<(), CowError> {
-    let target = root.join(&op.rel_path);
     let op_name = OsString::from(format!("op-{}", op.index));
-    let backup = backup_dir.join(&op_name);
-    let staged = stage_dir.join(&op_name);
     let (parent_rel, leaf) = split_parent_leaf(&op.rel_path)?;
 
-    if !op.is_delete
-        && fs::symlink_metadata(&staged).is_err()
-        && fs::symlink_metadata(&target).is_ok()
-    {
-        let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel)?;
-        unlinkat_fd(parent_fd.as_fd(), leaf, 0, &op.rel_path)?;
-    }
-    if fs::symlink_metadata(&backup).is_ok() {
-        if !parent_rel.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(root.join(parent_rel));
+    let staged_exists = fstatat_nofollow_fd(stage_fd, &op_name, &op.rel_path).is_ok();
+    if !op.is_delete && !staged_exists {
+        if let Ok(parent_fd) = open_dir_beneath_fd(root_fd, parent_rel) {
+            if fstatat_nofollow_fd(parent_fd.as_fd(), leaf, &op.rel_path).is_ok() {
+                unlinkat_fd(parent_fd.as_fd(), leaf, 0, &op.rel_path)?;
+            }
         }
-        let parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent_rel)?;
-        renameat_fd(
-            backup_fd.as_fd(),
-            &op_name,
-            parent_fd.as_fd(),
-            leaf,
-            &op.rel_path,
-        )?;
+    }
+    if fstatat_nofollow_fd(backup_fd, &op_name, &op.rel_path).is_ok() {
+        let parent_fd = if parent_rel.as_os_str().is_empty() {
+            open_dir_beneath_fd(root_fd, parent_rel)?
+        } else {
+            mkdir_p_beneath_fd(root_fd, parent_rel, 0o755)?
+        };
+        renameat_fd(backup_fd, &op_name, parent_fd.as_fd(), leaf, &op.rel_path)?;
     }
     Ok(())
 }
@@ -262,22 +259,53 @@ fn restore_file_op(
 /// validating all paths stored in `journal.json` before touching disk.
 pub(crate) fn recover_pending_transactions(root: &Path, meta_dir: &Path) -> Result<bool, CowError> {
     let tx_root = meta_dir.join("tx");
-    if !tx_root.is_dir() {
-        return Ok(false);
-    }
+    let tx_root_fd = match open_dir_root_nofollow(&tx_root) {
+        Ok(fd) => fd,
+        Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
     let mut recovered_committed = false;
-    for entry_res in fs::read_dir(&tx_root).map_err(|e| CowError::io(&tx_root, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(&tx_root, e))?;
-        let tx_dir = entry.path();
-        if !tx_dir.is_dir() {
+    let names = read_dir_fd_entries(tx_root_fd.as_fd(), &tx_root)?;
+    for name in names {
+        let tx_dir = tx_root.join(&name);
+        let stat = match fstatat_nofollow_fd(tx_root_fd.as_fd(), &name, &tx_dir) {
+            Ok(s) => s,
+            Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if !stat.is_dir() {
             continue;
         }
+        let tx_dir_fd = open_dir_at_fd(tx_root_fd.as_fd(), &name, &tx_dir)?;
         let jpath = tx_dir.join("journal.json");
-        if !jpath.is_file() {
+        let j_exists =
+            match fstatat_nofollow_fd(tx_dir_fd.as_fd(), OsStr::new("journal.json"), &jpath) {
+                Ok(s) if s.is_regular() => true,
+                Ok(_) => {
+                    return Err(CowError::ConfinementViolation {
+                        path: jpath,
+                        reason: "journal.json is not a regular file".to_string(),
+                    });
+                }
+                Err(CowError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+        if !j_exists {
             backend::remove_tree_safe(&tx_dir)?;
             continue;
         }
-        let raw = fs::read(&jpath).map_err(|e| CowError::io(&jpath, e))?;
+        let mut jf = open_file_read_at_fd(tx_dir_fd.as_fd(), OsStr::new("journal.json"), &jpath)?;
+        let mut raw = Vec::new();
+        jf.read_to_end(&mut raw)
+            .map_err(|e| CowError::io(&jpath, e))?;
         let record: JournalRecord = serde_json::from_slice(&raw)
             .map_err(|e| CowError::CorruptedMetadata(format!("{}: {e}", jpath.display())))?;
         validate_record_paths(&record)?;
@@ -312,7 +340,7 @@ fn validate_record_paths(record: &JournalRecord) -> Result<(), CowError> {
     Ok(())
 }
 
-fn split_parent_leaf(rel: &Path) -> Result<(&Path, &std::ffi::OsStr), CowError> {
+fn split_parent_leaf(rel: &Path) -> Result<(&Path, &OsStr), CowError> {
     let leaf = rel
         .file_name()
         .ok_or_else(|| CowError::InvalidPath(rel.to_path_buf()))?;
@@ -321,19 +349,29 @@ fn split_parent_leaf(rel: &Path) -> Result<(&Path, &std::ffi::OsStr), CowError> 
 }
 
 fn sync_touched_parents(root: &Path, record: &JournalRecord) -> Result<(), CowError> {
-    let mut parents: BTreeSet<PathBuf> = BTreeSet::new();
+    let root_fd = open_dir_root_nofollow(root)?;
+    let mut rel_parents: BTreeSet<PathBuf> = BTreeSet::new();
     for op in record
         .file_ops
         .iter()
         .chain(record.pre_mkdir_deletes.iter())
     {
-        if let Some(p) = root.join(&op.rel_path).parent() {
-            parents.insert(p.to_path_buf());
-        }
+        let parent = op.rel_path.parent().unwrap_or_else(|| Path::new(""));
+        rel_parents.insert(parent.to_path_buf());
     }
-    for p in parents {
-        if p.is_dir() {
-            sync_dir_path(&p)?;
+    for rel_dir in record
+        .dirs_to_create
+        .iter()
+        .chain(record.dirs_to_delete.iter())
+    {
+        let parent = rel_dir.parent().unwrap_or_else(|| Path::new(""));
+        rel_parents.insert(parent.to_path_buf());
+    }
+    for rel_parent in rel_parents {
+        match open_dir_beneath_fd(root_fd.as_fd(), &rel_parent) {
+            Ok(dir_fd) => sync_dir_fd(dir_fd.as_fd(), &rel_parent)?,
+            Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())

@@ -23,6 +23,7 @@ pub enum SpecialFileKind {
 }
 
 /// Error type returned by workspace pool, backend, confinement, and journal operations.
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum CowError {
     #[error("invalid fork label `{0}`: must be 1..=64 ASCII [A-Za-z0-9._-], not starting with '.' or '-'")]
@@ -49,6 +50,17 @@ pub enum CowError {
     #[error("path confinement violation at `{path}`: {reason}")]
     ConfinementViolation { path: PathBuf, reason: String },
 
+    #[error("external hardlink rejected at `{path}` (ino={ino}, nlink={nlink}, in_fork_links={in_fork_links})")]
+    ExternalHardlink {
+        path: PathBuf,
+        ino: u64,
+        nlink: u64,
+        in_fork_links: u64,
+    },
+
+    #[error("nested pool lock acquisition attempted on `{0}`")]
+    LockReentrant(PathBuf),
+
     #[error("resource limit exceeded: {0}")]
     LimitExceeded(String),
 
@@ -69,6 +81,9 @@ pub enum CowError {
 
     #[error("atomic transaction rollback triggered: {0}")]
     TransactionRolledBack(String),
+
+    #[error("merge committed to workspace root, but post-commit base sync failed at `{path}` ({reason}); base will be rebuilt on next pool open")]
+    PostCommitBaseSyncFailed { path: PathBuf, reason: String },
 
     #[error("I/O error at `{path}`: {source}")]
     Io {

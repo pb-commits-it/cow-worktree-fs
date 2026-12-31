@@ -1,16 +1,18 @@
-use crate::confinement::{open_regular_beneath, validate_relative_path, validate_symlink_target};
+use crate::confinement::{
+    fstatat_beneath_fd, fstatat_nofollow_fd, open_dir_at_fd, open_dir_root_nofollow,
+    open_file_create_new_beneath_fd, open_fork_root_fd, open_regular_beneath_fd, renameat_fd,
+    symlinkat_fd, validate_relative_path, validate_symlink_target,
+};
 use crate::error::CowError;
 use crate::merkle::merge3::MergePlan;
-use crate::sys::{create_dir_0700, os_to_cstring, sync_dir_path};
+use crate::sys::{create_dir_0700, sync_dir_fd};
 use crate::EntryKind;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum JournalState {
@@ -52,12 +54,22 @@ pub(crate) fn stage_transaction(
     create_dir_0700(&stage_dir)?;
     create_dir_0700(&backup_dir)?;
 
+    let root_fd = open_dir_root_nofollow(root)?;
+    let stage_fd = open_dir_root_nofollow(&stage_dir)?;
+    let tx_fd = open_dir_root_nofollow(tx_dir)?;
+
+    let pre_mkdir_set: BTreeSet<&Path> = plan
+        .pre_mkdir_deletes
+        .iter()
+        .map(PathBuf::as_path)
+        .collect();
+
     let mut next_idx = 0usize;
     let mut pre_mkdir_deletes = Vec::new();
     for del_path in &plan.pre_mkdir_deletes {
         validate_relative_path(del_path)?;
-        reject_symlink_ancestors(root, del_path)?;
-        let had_original = fs::symlink_metadata(root.join(del_path)).is_ok();
+        reject_symlink_ancestors_fd(root_fd.as_fd(), del_path, &BTreeSet::new())?;
+        let had_original = fstatat_beneath_fd(root_fd.as_fd(), del_path)?.is_some();
         pre_mkdir_deletes.push(FileOpRecord {
             index: next_idx,
             rel_path: del_path.clone(),
@@ -70,10 +82,18 @@ pub(crate) fn stage_transaction(
     let mut dirs_to_create = Vec::new();
     for rel_dir in &plan.dirs_to_create {
         validate_relative_path(rel_dir)?;
-        reject_symlink_ancestors(root, rel_dir)?;
-        if fs::symlink_metadata(root.join(rel_dir)).is_err()
-            || plan.pre_mkdir_deletes.contains(rel_dir)
-        {
+        reject_symlink_ancestors_fd(root_fd.as_fd(), rel_dir, &pre_mkdir_set)?;
+        let exists = match fstatat_beneath_fd(root_fd.as_fd(), rel_dir) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(CowError::ConfinementViolation { .. })
+                if has_ancestor_in(rel_dir, &pre_mkdir_set) =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+        };
+        if !exists || pre_mkdir_set.contains(rel_dir.as_path()) {
             dirs_to_create.push(rel_dir.clone());
         }
     }
@@ -81,11 +101,11 @@ pub(crate) fn stage_transaction(
     let mut file_ops = Vec::new();
     for upsert in &plan.upserts {
         validate_relative_path(&upsert.path)?;
-        reject_symlink_ancestors(root, &upsert.path)?;
+        reject_symlink_ancestors_fd(root_fd.as_fd(), &upsert.path, &pre_mkdir_set)?;
         let idx = next_idx;
         next_idx += 1;
-        let stage_path = stage_dir.join(format!("op-{idx}"));
-        let fork_dir = meta_dir.join("forks").join(upsert.source_fork.as_str());
+        let op_name = OsString::from(format!("op-{idx}"));
+        let fork_fd = open_fork_root_fd(meta_dir, upsert.source_fork.as_str())?;
         match &upsert.meta.kind {
             EntryKind::Regular { exec } => {
                 let target_mode = if upsert.meta.mode != 0 {
@@ -95,22 +115,31 @@ pub(crate) fn stage_transaction(
                 } else {
                     0o644
                 };
-                stage_regular_file(
-                    &fork_dir,
+                stage_regular_file_fd(
+                    fork_fd.as_fd(),
                     &upsert.path,
-                    &stage_path,
+                    stage_fd.as_fd(),
+                    &op_name,
                     target_mode,
                     upsert.meta.blake3,
                 )?;
             }
             EntryKind::Symlink { target } => {
                 validate_symlink_target(&upsert.path, target.as_slice())?;
-                let os_target = OsStr::from_bytes(target.as_slice());
-                symlink(os_target, &stage_path).map_err(|e| CowError::io(&stage_path, e))?;
+                symlinkat_fd(target.as_slice(), stage_fd.as_fd(), &op_name, &upsert.path)?;
             }
             EntryKind::Dir => continue,
         }
-        let had_original = fs::symlink_metadata(root.join(&upsert.path)).is_ok();
+        let had_original = match fstatat_beneath_fd(root_fd.as_fd(), &upsert.path) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(CowError::ConfinementViolation { .. })
+                if has_ancestor_in(&upsert.path, &pre_mkdir_set) =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+        };
         file_ops.push(FileOpRecord {
             index: idx,
             rel_path: upsert.path.clone(),
@@ -121,8 +150,8 @@ pub(crate) fn stage_transaction(
 
     for del_path in &plan.deletes {
         validate_relative_path(del_path)?;
-        reject_symlink_ancestors(root, del_path)?;
-        let had_original = fs::symlink_metadata(root.join(del_path)).is_ok();
+        reject_symlink_ancestors_fd(root_fd.as_fd(), del_path, &pre_mkdir_set)?;
+        let had_original = fstatat_beneath_fd(root_fd.as_fd(), del_path)?.is_some();
         let idx = next_idx;
         next_idx += 1;
         file_ops.push(FileOpRecord {
@@ -136,7 +165,7 @@ pub(crate) fn stage_transaction(
     let mut dirs_to_delete = Vec::new();
     for rel_dir in &plan.dirs_to_delete {
         validate_relative_path(rel_dir)?;
-        reject_symlink_ancestors(root, rel_dir)?;
+        reject_symlink_ancestors_fd(root_fd.as_fd(), rel_dir, &pre_mkdir_set)?;
         dirs_to_delete.push(rel_dir.clone());
     }
 
@@ -149,24 +178,27 @@ pub(crate) fn stage_transaction(
         dirs_to_delete,
     };
     persist_journal(tx_dir, &record)?;
-    sync_dir_path(&stage_dir)?;
-    sync_dir_path(tx_dir)?;
+    sync_dir_fd(stage_fd.as_fd(), &stage_dir)?;
+    sync_dir_fd(tx_fd.as_fd(), tx_dir)?;
     Ok(record)
 }
 
-fn stage_regular_file(
-    fork_dir: &Path,
+fn has_ancestor_in(rel: &Path, set: &BTreeSet<&Path>) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .any(|a| !a.as_os_str().is_empty() && set.contains(a))
+}
+
+fn stage_regular_file_fd(
+    fork_fd: BorrowedFd<'_>,
     rel: &Path,
-    stage_path: &Path,
+    stage_fd: BorrowedFd<'_>,
+    stage_name: &OsStr,
     mode: u32,
     expected_blake3: [u8; 32],
 ) -> Result<(), CowError> {
-    let mut src = open_regular_beneath(fork_dir, rel)?;
-    let mut dst = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(stage_path)
-        .map_err(|e| CowError::io(stage_path, e))?;
+    let mut src = open_regular_beneath_fd(fork_fd, rel)?;
+    let mut dst = open_file_create_new_beneath_fd(stage_fd, stage_name, mode, rel)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"file\0");
     let mut buf = [0u8; 64 * 1024];
@@ -176,8 +208,7 @@ fn stage_regular_file(
             break;
         }
         hasher.update(&buf[..n]);
-        dst.write_all(&buf[..n])
-            .map_err(|e| CowError::io(stage_path, e))?;
+        dst.write_all(&buf[..n]).map_err(|e| CowError::io(rel, e))?;
     }
     if *hasher.finalize().as_bytes() != expected_blake3 {
         return Err(CowError::CorruptedMetadata(format!(
@@ -185,27 +216,61 @@ fn stage_regular_file(
             rel.display()
         )));
     }
-    dst.set_permissions(fs::Permissions::from_mode(mode & 0o777))
-        .map_err(|e| CowError::io(stage_path, e))?;
-    dst.sync_all().map_err(|e| CowError::io(stage_path, e))?;
+    dst.sync_all().map_err(|e| CowError::io(rel, e))?;
     Ok(())
 }
 
-pub(crate) fn reject_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), CowError> {
-    let mut cur = root.to_path_buf();
-    if let Some(parent) = rel.parent() {
-        for comp in parent.components() {
-            if let std::path::Component::Normal(name) = comp {
-                cur.push(name);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(CowError::ConfinementViolation {
-                            path: rel.to_path_buf(),
-                            reason: "symlinked ancestor inside workspace root".to_string(),
-                        });
+/// Checks every existing strict ancestor of `rel` beneath `root_fd` via `fstatat(AT_SYMLINK_NOFOLLOW)`
+/// + `openat(O_DIRECTORY | O_NOFOLLOW)`, rejecting symlinked ancestors unless replaced in `allowed_replaced`.
+pub(crate) fn reject_symlink_ancestors_fd(
+    root_fd: BorrowedFd<'_>,
+    rel: &Path,
+    allowed_replaced: &BTreeSet<&Path>,
+) -> Result<(), CowError> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur_path = PathBuf::new();
+    let mut held: Option<std::os::fd::OwnedFd> = None;
+    for comp in parent.components() {
+        let Component::Normal(name) = comp else {
+            return Err(CowError::InvalidPath(rel.to_path_buf()));
+        };
+        cur_path.push(name);
+        let dir_fd = match &held {
+            Some(fd) => fd.as_fd(),
+            None => root_fd,
+        };
+        match fstatat_nofollow_fd(dir_fd, name, &cur_path) {
+            Ok(stat) => {
+                if stat.is_symlink() {
+                    if allowed_replaced.contains(cur_path.as_path()) {
+                        return Ok(());
                     }
+                    return Err(CowError::ConfinementViolation {
+                        path: rel.to_path_buf(),
+                        reason: "symlinked ancestor inside workspace root".to_string(),
+                    });
                 }
+                if !stat.is_dir() {
+                    if allowed_replaced.contains(cur_path.as_path()) {
+                        return Ok(());
+                    }
+                    return Err(CowError::ConfinementViolation {
+                        path: rel.to_path_buf(),
+                        reason: "non-directory ancestor inside workspace root".to_string(),
+                    });
+                }
+                let next = open_dir_at_fd(dir_fd, name, &cur_path)?;
+                held = Some(next);
             }
+            Err(CowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -214,60 +279,14 @@ pub(crate) fn reject_symlink_ancestors(root: &Path, rel: &Path) -> Result<(), Co
 pub(crate) fn persist_journal(tx_dir: &Path, record: &JournalRecord) -> Result<(), CowError> {
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|e| CowError::CorruptedMetadata(e.to_string()))?;
-    let tmp = tx_dir.join("journal.json.tmp");
-    let dst = tx_dir.join("journal.json");
-    let mut f = File::create(&tmp).map_err(|e| CowError::io(&tmp, e))?;
-    f.write_all(&bytes).map_err(|e| CowError::io(&tmp, e))?;
-    f.sync_all().map_err(|e| CowError::io(&tmp, e))?;
+    let tx_fd = open_dir_root_nofollow(tx_dir)?;
+    let tmp_name = OsStr::new("journal.json.tmp");
+    let dst_name = OsStr::new("journal.json");
+    let _ = crate::confinement::unlinkat_fd(tx_fd.as_fd(), tmp_name, 0, tx_dir);
+    let mut f = open_file_create_new_beneath_fd(tx_fd.as_fd(), tmp_name, 0o600, tx_dir)?;
+    f.write_all(&bytes).map_err(|e| CowError::io(tx_dir, e))?;
+    f.sync_all().map_err(|e| CowError::io(tx_dir, e))?;
     drop(f);
-    let csrc = os_to_cstring(tmp.as_os_str(), &tmp)?;
-    let cdst = os_to_cstring(dst.as_os_str(), &dst)?;
-    // SAFETY: `csrc` and `cdst` are valid NUL-terminated paths inside `tx_dir`.
-    let rc =
-        unsafe { libc::renameat(libc::AT_FDCWD, csrc.as_ptr(), libc::AT_FDCWD, cdst.as_ptr()) };
-    if rc != 0 {
-        return Err(CowError::io(&dst, io::Error::last_os_error()));
-    }
-    sync_dir_path(tx_dir)
-}
-
-pub(crate) fn renameat_fd(
-    old_dir: BorrowedFd<'_>,
-    old_name: &OsStr,
-    new_dir: BorrowedFd<'_>,
-    new_name: &OsStr,
-    ctx: &Path,
-) -> Result<(), CowError> {
-    let cold = os_to_cstring(old_name, ctx)?;
-    let cnew = os_to_cstring(new_name, ctx)?;
-    // SAFETY: `old_dir` and `new_dir` are valid open directory fds; names are NUL-terminated.
-    let rc = unsafe {
-        libc::renameat(
-            old_dir.as_raw_fd(),
-            cold.as_ptr(),
-            new_dir.as_raw_fd(),
-            cnew.as_ptr(),
-        )
-    };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(CowError::io(ctx, io::Error::last_os_error()))
-    }
-}
-
-pub(crate) fn unlinkat_fd(
-    dir: BorrowedFd<'_>,
-    name: &OsStr,
-    flags: i32,
-    ctx: &Path,
-) -> Result<(), CowError> {
-    let cname = os_to_cstring(name, ctx)?;
-    // SAFETY: `dir` is an open directory fd and `cname` is a valid NUL-terminated filename.
-    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), cname.as_ptr(), flags) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(CowError::io(ctx, io::Error::last_os_error()))
-    }
+    renameat_fd(tx_fd.as_fd(), tmp_name, tx_fd.as_fd(), dst_name, tx_dir)?;
+    sync_dir_fd(tx_fd.as_fd(), tx_dir)
 }

@@ -1,12 +1,14 @@
-use crate::confinement::{open_regular_beneath, validate_symlink_chains};
+use crate::confinement::{
+    fstatat_beneath_fd, open_dir_beneath_fd, open_dir_root_nofollow, open_regular_beneath_fd,
+    readlinkat_fd, validate_symlink_chains, EntryStat,
+};
 use crate::error::CowError;
-use crate::merkle::manifest::{hash_dir, hash_regular_file_beneath, hash_symlink_target};
+use crate::merkle::manifest::{hash_dir, hash_open_regular_file, hash_symlink_target};
 use crate::merkle::{Manifest, MergePlan};
 use crate::{EntryKind, ForkId, MergeConflict};
 use bstr::BString;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
 /// Verifies that every path targeted by `plan` still matches `base` on disk in `root`.
@@ -18,6 +20,13 @@ pub(crate) fn verify_root_matches_base(
     base: &Manifest,
     plan: &MergePlan,
 ) -> Result<Vec<MergeConflict>, CowError> {
+    let root_fd = open_dir_root_nofollow(root)?;
+    let pre_mkdir_set: BTreeSet<&Path> = plan
+        .pre_mkdir_deletes
+        .iter()
+        .map(PathBuf::as_path)
+        .collect();
+
     let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
     for p in &plan.pre_mkdir_deletes {
         touched.insert(p.clone());
@@ -34,26 +43,13 @@ pub(crate) fn verify_root_matches_base(
 
     let mut conflicts = Vec::new();
     for rel in touched {
-        let abs = root.join(&rel);
         let expected = base.entries.get(&rel);
-        let disk_meta = match fs::symlink_metadata(&abs) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e)
-                if e.raw_os_error() == Some(libc::ENOTDIR)
-                    && rel.ancestors().skip(1).any(|a| {
-                        !a.as_os_str().is_empty() && plan.pre_mkdir_deletes.iter().any(|d| d == a)
-                    }) =>
-            {
-                None
-            }
-            Err(e) => return Err(CowError::io(&abs, e)),
-        };
+        let disk_stat = stat_for_verify(root_fd.as_fd(), &rel, &pre_mkdir_set)?;
 
-        match (expected, disk_meta) {
+        match (expected, disk_stat) {
             (None, None) => {}
-            (None, Some(meta)) => {
-                let disk_hash = hash_disk_entry(root, &rel, &meta)?;
+            (None, Some(stat)) => {
+                let disk_hash = hash_disk_entry_fd(root_fd.as_fd(), &rel, stat)?;
                 let planned_hash = plan
                     .upserts
                     .iter()
@@ -81,8 +77,8 @@ pub(crate) fn verify_root_matches_base(
                     let _ = exp;
                 }
             }
-            (Some(exp), Some(meta)) => {
-                let (disk_kind, disk_hash) = inspect_disk_entry(root, &rel, &meta)?;
+            (Some(exp), Some(stat)) => {
+                let (disk_kind, disk_hash) = inspect_disk_entry_fd(root_fd.as_fd(), &rel, stat)?;
                 if disk_kind != exp.kind || disk_hash != exp.blake3 {
                     let planned_hash = plan
                         .upserts
@@ -109,6 +105,26 @@ pub(crate) fn verify_root_matches_base(
         }
     }
     Ok(conflicts)
+}
+
+fn stat_for_verify(
+    root_fd: BorrowedFd<'_>,
+    rel: &Path,
+    pre_mkdir_set: &BTreeSet<&Path>,
+) -> Result<Option<EntryStat>, CowError> {
+    for anc in rel.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if pre_mkdir_set.contains(anc) {
+            if let Some(anc_stat) = fstatat_beneath_fd(root_fd, anc)? {
+                if !anc_stat.is_dir() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    fstatat_beneath_fd(root_fd, rel)
 }
 
 /// Validates symlink chains over the projected post-merge tree so multiple forks cannot
@@ -140,42 +156,48 @@ pub(crate) fn validate_projected_symlinks(
     validate_symlink_chains(&projected)
 }
 
-fn inspect_disk_entry(
-    root: &Path,
+fn inspect_disk_entry_fd(
+    root_fd: BorrowedFd<'_>,
     rel: &Path,
-    meta: &fs::Metadata,
+    stat: EntryStat,
 ) -> Result<(EntryKind, [u8; 32]), CowError> {
-    use std::os::unix::fs::MetadataExt;
-    let ftype = meta.file_type();
-    if ftype.is_dir() {
+    if stat.is_dir() {
         Ok((EntryKind::Dir, hash_dir()))
-    } else if ftype.is_symlink() {
-        let target = fs::read_link(root.join(rel)).map_err(|e| CowError::io(rel, e))?;
-        let bytes = target.as_os_str().as_bytes();
-        let h = hash_symlink_target(bytes);
+    } else if stat.is_symlink() {
+        let leaf = rel
+            .file_name()
+            .ok_or_else(|| CowError::InvalidPath(rel.to_path_buf()))?;
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        let parent_fd = open_dir_beneath_fd(root_fd, parent)?;
+        let bytes = readlinkat_fd(parent_fd.as_fd(), leaf, rel)?;
+        let h = hash_symlink_target(&bytes);
         Ok((
             EntryKind::Symlink {
-                target: BString::from(bytes.to_vec()),
+                target: BString::from(bytes),
             },
             h,
         ))
-    } else if ftype.is_file() {
-        let _ = open_regular_beneath(root, rel)?;
-        let h = hash_regular_file_beneath(root, rel)?;
+    } else if stat.is_regular() {
+        let mut file = open_regular_beneath_fd(root_fd, rel)?;
+        let h = hash_open_regular_file(&mut file, rel)?;
         Ok((
             EntryKind::Regular {
-                exec: (meta.mode() & 0o111) != 0,
+                exec: stat.is_exec(),
             },
             h,
         ))
     } else {
         Err(CowError::UnsupportedSpecialFile {
             path: rel.to_path_buf(),
-            kind: crate::sys::classify_special_mode(meta.mode()),
+            kind: crate::sys::classify_special_mode(stat.mode),
         })
     }
 }
 
-fn hash_disk_entry(root: &Path, rel: &Path, meta: &fs::Metadata) -> Result<[u8; 32], CowError> {
-    Ok(inspect_disk_entry(root, rel, meta)?.1)
+fn hash_disk_entry_fd(
+    root_fd: BorrowedFd<'_>,
+    rel: &Path,
+    stat: EntryStat,
+) -> Result<[u8; 32], CowError> {
+    Ok(inspect_disk_entry_fd(root_fd, rel, stat)?.1)
 }

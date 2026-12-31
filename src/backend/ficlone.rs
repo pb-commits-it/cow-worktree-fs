@@ -1,20 +1,26 @@
+#![allow(unsafe_code)]
+
 #[cfg(any(target_os = "linux", test))]
-use crate::confinement::validate_symlink_target;
+use crate::confinement::{
+    fstat_fd, fstatat_nofollow_fd, open_dir_at_fd, open_dir_or_create_at_fd,
+    open_dir_root_nofollow, open_file_create_new_beneath_fd, open_file_read_at_fd,
+    read_dir_fd_entries, readlinkat_fd, symlinkat_fd, validate_symlink_target,
+};
 use crate::error::{CowError, SpecialFilePolicy};
 #[cfg(any(target_os = "linux", test))]
 use crate::merkle::manifest::META_DIR_NAME;
 #[cfg(any(target_os = "linux", test))]
-use crate::sys::{
-    classify_special_mode, metadata_timestamps_ns, open_regular_nofollow, set_fd_mtime_ns,
-};
+use crate::sys::{classify_special_mode, set_fd_mtime_ns};
+#[cfg(target_os = "linux")]
+use std::fs::OpenOptions;
 #[cfg(any(target_os = "linux", test))]
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 #[cfg(any(target_os = "linux", test))]
 use std::io;
 #[cfg(any(target_os = "linux", test))]
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(any(target_os = "linux", test))]
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 #[cfg(any(target_os = "linux", test))]
 use std::path::PathBuf;
@@ -99,14 +105,25 @@ pub(crate) fn clone_ficlone_with_ops<O: FicloneOps>(
     policy: SpecialFilePolicy,
     max_depth: usize,
 ) -> Result<(), CowError> {
-    clone_dir_recursive(ops, src_root, dst_root, Path::new(""), policy, 0, max_depth)
+    fs::create_dir_all(dst_root).map_err(|e| CowError::io(dst_root, e))?;
+    let src_fd = open_dir_root_nofollow(src_root)?;
+    let dst_fd = open_dir_root_nofollow(dst_root)?;
+    clone_dir_recursive_fd(
+        ops,
+        src_fd.as_fd(),
+        dst_fd.as_fd(),
+        Path::new(""),
+        policy,
+        0,
+        max_depth,
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn clone_dir_recursive<O: FicloneOps>(
+fn clone_dir_recursive_fd<O: FicloneOps>(
     ops: &O,
-    src_dir: &Path,
-    dst_dir: &Path,
+    src_dir_fd: BorrowedFd<'_>,
+    dst_dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
     policy: SpecialFilePolicy,
     depth: usize,
@@ -117,36 +134,50 @@ fn clone_dir_recursive<O: FicloneOps>(
             "directory nesting depth exceeded {max_depth}"
         )));
     }
-    fs::create_dir_all(dst_dir).map_err(|e| CowError::io(dst_dir, e))?;
-    for entry_res in fs::read_dir(src_dir).map_err(|e| CowError::io(src_dir, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(src_dir, e))?;
-        let name = entry.file_name();
+    let names = read_dir_fd_entries(src_dir_fd, rel_dir)?;
+    for name in names {
         if depth == 0 && name == META_DIR_NAME {
             continue;
         }
-        let src = src_dir.join(&name);
-        let dst = dst_dir.join(&name);
         let rel = if rel_dir.as_os_str().is_empty() {
             PathBuf::from(&name)
         } else {
             rel_dir.join(&name)
         };
-        let meta = fs::symlink_metadata(&src).map_err(|e| CowError::io(&src, e))?;
-        let ftype = meta.file_type();
-        if ftype.is_dir() {
-            clone_dir_recursive(ops, &src, &dst, &rel, policy, depth + 1, max_depth)?;
-        } else if ftype.is_file() {
-            clone_single_file(ops, &src, &dst, &meta)?;
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| CowError::io(&src, e))?;
-            validate_symlink_target(&rel, target.as_os_str().as_bytes())?;
-            symlink(&target, &dst).map_err(|e| CowError::io(&dst, e))?;
+        let stat = fstatat_nofollow_fd(src_dir_fd, &name, &rel)?;
+        if stat.is_dir() {
+            let child_src = open_dir_at_fd(src_dir_fd, &name, &rel)?;
+            let child_dst = open_dir_or_create_at_fd(dst_dir_fd, &name, 0o755, &rel)?;
+            clone_dir_recursive_fd(
+                ops,
+                child_src.as_fd(),
+                child_dst.as_fd(),
+                &rel,
+                policy,
+                depth + 1,
+                max_depth,
+            )?;
+        } else if stat.is_regular() {
+            let src_file = open_file_read_at_fd(src_dir_fd, &name, &rel)?;
+            let src_stat = fstat_fd(src_file.as_fd(), &rel)?;
+            let mode = src_stat.mode & 0o777;
+            let dst_file = open_file_create_new_beneath_fd(dst_dir_fd, &name, mode, &rel)?;
+            ops.clone_fd(&src_file, &dst_file)
+                .map_err(|e| CowError::io(&rel, e))?;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| CowError::io(&rel, e))?;
+            set_fd_mtime_ns(&dst_file, src_stat.mtime_ns).map_err(|e| CowError::io(&rel, e))?;
+        } else if stat.is_symlink() {
+            let target = readlinkat_fd(src_dir_fd, &name, &rel)?;
+            validate_symlink_target(&rel, &target)?;
+            symlinkat_fd(&target, dst_dir_fd, &name, &rel)?;
         } else {
             match policy {
                 SpecialFilePolicy::Reject => {
                     return Err(CowError::UnsupportedSpecialFile {
-                        path: src,
-                        kind: classify_special_mode(meta.mode()),
+                        path: rel,
+                        kind: classify_special_mode(stat.mode),
                     });
                 }
                 SpecialFilePolicy::Skip => {}
@@ -156,34 +187,11 @@ fn clone_dir_recursive<O: FicloneOps>(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn clone_single_file<O: FicloneOps>(
-    ops: &O,
-    src: &Path,
-    dst: &Path,
-    src_meta: &fs::Metadata,
-) -> Result<(), CowError> {
-    let src_file = open_regular_nofollow(src)?;
-    let dst_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(dst)
-        .map_err(|e| CowError::io(dst, e))?;
-    ops.clone_fd(&src_file, &dst_file)
-        .map_err(|e| CowError::io(dst, e))?;
-    let mode = src_meta.mode() & 0o777;
-    dst_file
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|e| CowError::io(dst, e))?;
-    let (mtime_ns, _) = metadata_timestamps_ns(src_meta);
-    set_fd_mtime_ns(&dst_file, mtime_ns).map_err(|e| CowError::io(dst, e))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 

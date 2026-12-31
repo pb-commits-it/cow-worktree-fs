@@ -1,3 +1,5 @@
+#![allow(unsafe_code)]
+
 use crate::error::CowError;
 use crate::pool::validate_fork_label;
 use crate::{ForkId, WorkspacePool};

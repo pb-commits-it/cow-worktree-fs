@@ -1,4 +1,8 @@
-use crate::confinement::validate_symlink_target;
+use crate::confinement::{
+    fstat_fd, fstatat_nofollow_fd, linkat_beneath_fd, open_dir_at_fd, open_dir_or_create_at_fd,
+    open_dir_root_nofollow, open_file_create_new_beneath_fd, open_file_read_at_fd,
+    read_dir_fd_entries, readlinkat_fd, symlinkat_fd, validate_symlink_target,
+};
 use crate::error::{CowError, SpecialFilePolicy};
 use crate::merkle::manifest::META_DIR_NAME;
 use crate::sys::{
@@ -6,14 +10,15 @@ use crate::sys::{
 };
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Builds the immutable read-only (`0444`/`0555`) base snapshot from `src_root` into `base_dir`.
 ///
-/// Regular files are copied into `base_dir` with `0444` (or `0555` if executable) and preserved
-/// `mtime` so the user's live `src_root` stays writable and insulated from fork inodes.
+/// Regular files are copied into `base_dir` with write bits stripped (`(mode & 0o555) | 0o400`)
+/// and preserved `mtime` so the user's live `src_root` stays writable and insulated from fork inodes.
 pub fn build_readonly_base_snapshot(
     src_root: &Path,
     base_dir: &Path,
@@ -23,12 +28,22 @@ pub fn build_readonly_base_snapshot(
     if base_dir.exists() {
         crate::backend::remove_tree_safe(base_dir)?;
     }
-    copy_into_readonly_base(src_root, base_dir, Path::new(""), policy, 0, max_depth)
+    fs::create_dir_all(base_dir).map_err(|e| CowError::io(base_dir, e))?;
+    let src_fd = open_dir_root_nofollow(src_root)?;
+    let dst_fd = open_dir_root_nofollow(base_dir)?;
+    copy_into_readonly_base_fd(
+        src_fd.as_fd(),
+        dst_fd.as_fd(),
+        Path::new(""),
+        policy,
+        0,
+        max_depth,
+    )
 }
 
-fn copy_into_readonly_base(
-    src_dir: &Path,
-    dst_dir: &Path,
+fn copy_into_readonly_base_fd(
+    src_dir_fd: BorrowedFd<'_>,
+    dst_dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
     policy: SpecialFilePolicy,
     depth: usize,
@@ -39,36 +54,48 @@ fn copy_into_readonly_base(
             "directory nesting depth exceeded {max_depth}"
         )));
     }
-    fs::create_dir_all(dst_dir).map_err(|e| CowError::io(dst_dir, e))?;
-    for entry_res in fs::read_dir(src_dir).map_err(|e| CowError::io(src_dir, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(src_dir, e))?;
-        let name = entry.file_name();
+    let names = read_dir_fd_entries(src_dir_fd, rel_dir)?;
+    for name in names {
         if depth == 0 && name == META_DIR_NAME {
             continue;
         }
-        let src = src_dir.join(&name);
-        let dst = dst_dir.join(&name);
         let rel = if rel_dir.as_os_str().is_empty() {
             PathBuf::from(&name)
         } else {
             rel_dir.join(&name)
         };
-        let meta = fs::symlink_metadata(&src).map_err(|e| CowError::io(&src, e))?;
-        let ftype = meta.file_type();
-        if ftype.is_dir() {
-            copy_into_readonly_base(&src, &dst, &rel, policy, depth + 1, max_depth)?;
-        } else if ftype.is_file() {
-            copy_single_readonly_file(&src, &dst, &meta)?;
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| CowError::io(&src, e))?;
-            validate_symlink_target(&rel, target.as_os_str().as_bytes())?;
-            symlink(&target, &dst).map_err(|e| CowError::io(&dst, e))?;
+        let stat = fstatat_nofollow_fd(src_dir_fd, &name, &rel)?;
+        if stat.is_dir() {
+            let child_src = open_dir_at_fd(src_dir_fd, &name, &rel)?;
+            let child_dst = open_dir_or_create_at_fd(dst_dir_fd, &name, 0o755, &rel)?;
+            copy_into_readonly_base_fd(
+                child_src.as_fd(),
+                child_dst.as_fd(),
+                &rel,
+                policy,
+                depth + 1,
+                max_depth,
+            )?;
+        } else if stat.is_regular() {
+            let mut src_file = open_file_read_at_fd(src_dir_fd, &name, &rel)?;
+            let src_stat = fstat_fd(src_file.as_fd(), &rel)?;
+            let mut dst_file = open_file_create_new_beneath_fd(dst_dir_fd, &name, 0o600, &rel)?;
+            io::copy(&mut src_file, &mut dst_file).map_err(|e| CowError::io(&rel, e))?;
+            set_fd_mtime_ns(&dst_file, src_stat.mtime_ns).map_err(|e| CowError::io(&rel, e))?;
+            let ro_mode = (src_stat.mode & 0o555) | 0o400;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(ro_mode))
+                .map_err(|e| CowError::io(&rel, e))?;
+        } else if stat.is_symlink() {
+            let target = readlinkat_fd(src_dir_fd, &name, &rel)?;
+            validate_symlink_target(&rel, &target)?;
+            symlinkat_fd(&target, dst_dir_fd, &name, &rel)?;
         } else {
             match policy {
                 SpecialFilePolicy::Reject => {
                     return Err(CowError::UnsupportedSpecialFile {
-                        path: src,
-                        kind: classify_special_mode(meta.mode()),
+                        path: rel,
+                        kind: classify_special_mode(stat.mode),
                     });
                 }
                 SpecialFilePolicy::Skip => {}
@@ -114,6 +141,7 @@ pub fn clone_hardlink_workspace(
     policy: SpecialFilePolicy,
     max_depth: usize,
 ) -> Result<(), CowError> {
+    fs::create_dir_all(dst_root).map_err(|e| CowError::io(dst_root, e))?;
     let seed = dst_root
         .file_name()
         .map(|n| {
@@ -122,12 +150,23 @@ pub fn clone_hardlink_workspace(
             })
         })
         .unwrap_or(0);
-    hardlink_dir_recursive(base_dir, dst_root, policy, 0, max_depth, seed)
+    let src_fd = open_dir_root_nofollow(base_dir)?;
+    let dst_fd = open_dir_root_nofollow(dst_root)?;
+    hardlink_dir_recursive_fd(
+        src_fd.as_fd(),
+        dst_fd.as_fd(),
+        Path::new(""),
+        policy,
+        0,
+        max_depth,
+        seed,
+    )
 }
 
-fn hardlink_dir_recursive(
-    src_dir: &Path,
-    dst_dir: &Path,
+fn hardlink_dir_recursive_fd(
+    src_dir_fd: BorrowedFd<'_>,
+    dst_dir_fd: BorrowedFd<'_>,
+    rel_dir: &Path,
     policy: SpecialFilePolicy,
     depth: usize,
     max_depth: usize,
@@ -138,37 +177,44 @@ fn hardlink_dir_recursive(
             "directory nesting depth exceeded {max_depth}"
         )));
     }
-    fs::create_dir_all(dst_dir).map_err(|e| CowError::io(dst_dir, e))?;
-    let mut entries = Vec::new();
-    for entry_res in fs::read_dir(src_dir).map_err(|e| CowError::io(src_dir, e))? {
-        entries.push(entry_res.map_err(|e| CowError::io(src_dir, e))?);
-    }
+    let mut entries = read_dir_fd_entries(src_dir_fd, rel_dir)?;
     if entries.len() > 1 {
         let rot = stagger_seed % entries.len();
         entries.rotate_left(rot);
     }
-    for entry in entries {
-        let name = entry.file_name();
+    for name in entries {
         if depth == 0 && name == META_DIR_NAME {
             continue;
         }
-        let src = src_dir.join(&name);
-        let dst = dst_dir.join(&name);
-        let ftype = entry.file_type().map_err(|e| CowError::io(&src, e))?;
-        if ftype.is_dir() {
-            hardlink_dir_recursive(&src, &dst, policy, depth + 1, max_depth, stagger_seed)?;
-        } else if ftype.is_file() {
-            fs::hard_link(&src, &dst).map_err(|e| CowError::io(&dst, e))?;
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| CowError::io(&src, e))?;
-            symlink(&target, &dst).map_err(|e| CowError::io(&dst, e))?;
+        let rel = if rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&name)
         } else {
-            let meta = fs::symlink_metadata(&src).map_err(|e| CowError::io(&src, e))?;
+            rel_dir.join(&name)
+        };
+        let stat = fstatat_nofollow_fd(src_dir_fd, &name, &rel)?;
+        if stat.is_dir() {
+            let child_src = open_dir_at_fd(src_dir_fd, &name, &rel)?;
+            let child_dst = open_dir_or_create_at_fd(dst_dir_fd, &name, 0o755, &rel)?;
+            hardlink_dir_recursive_fd(
+                child_src.as_fd(),
+                child_dst.as_fd(),
+                &rel,
+                policy,
+                depth + 1,
+                max_depth,
+                stagger_seed,
+            )?;
+        } else if stat.is_regular() {
+            linkat_beneath_fd(src_dir_fd, &name, dst_dir_fd, &name, &rel)?;
+        } else if stat.is_symlink() {
+            let target = readlinkat_fd(src_dir_fd, &name, &rel)?;
+            symlinkat_fd(&target, dst_dir_fd, &name, &rel)?;
+        } else {
             match policy {
                 SpecialFilePolicy::Reject => {
                     return Err(CowError::UnsupportedSpecialFile {
-                        path: src,
-                        kind: classify_special_mode(meta.mode()),
+                        path: rel,
+                        kind: classify_special_mode(stat.mode),
                     });
                 }
                 SpecialFilePolicy::Skip => {}

@@ -81,7 +81,8 @@ fn rejects_fifo_and_unix_socket_injection_without_blocking() {
     let fifo_path = f1.path().join("trap.fifo");
     let cpath = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
     // SAFETY: valid NUL-terminated path and mode.
-    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
 
     let err = pool.diff(ForkId("fifo-fork".into())).unwrap_err();
     assert!(
@@ -217,10 +218,8 @@ fn hardlink_tamper_with_mtime_and_chmod_restore_caught_across_later_fork() {
     let cpath = CString::new(file_path.as_os_str().as_bytes()).unwrap();
     let times = [old_time, old_time];
     // SAFETY: valid C path and timespec array.
-    assert_eq!(
-        unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) },
-        0
-    );
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0);
 
     let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
     let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
@@ -232,10 +231,8 @@ fn hardlink_tamper_with_mtime_and_chmod_restore_caught_across_later_fork() {
     fs::write(&target, b"CORRUPTD-1234567").unwrap();
     let ctgt = CString::new(target.as_os_str().as_bytes()).unwrap();
     // SAFETY: valid C path and timespec array.
-    assert_eq!(
-        unsafe { libc::utimensat(libc::AT_FDCWD, ctgt.as_ptr(), times.as_ptr(), 0) },
-        0
-    );
+    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, ctgt.as_ptr(), times.as_ptr(), 0) };
+    assert_eq!(rc, 0);
     fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
 
     // Subsequent unrelated fork must catch the tamper BEFORE advancing last_link_ctime_ns.

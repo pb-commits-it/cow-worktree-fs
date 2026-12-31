@@ -1,13 +1,19 @@
 use crate::backend::{self, hardlink};
-use crate::confinement::{open_regular_beneath, validate_relative_path};
+use crate::confinement::{
+    copy_regular_beneath_verified, fstat_fd, fstatat_beneath_fd, fstatat_nofollow_fd,
+    mkdir_p_beneath_fd, open_dir_beneath_fd, open_dir_root_nofollow, open_fork_root_fd,
+    open_regular_beneath_fd, readlinkat_fd, symlinkat_fd, unlinkat_fd, validate_relative_path,
+    verify_regular_beneath_fd, write_file_beneath,
+};
 use crate::error::{CowError, SpecialFilePolicy};
 use crate::merkle::manifest::{
-    compute_merkle_root, hash_dir, hash_regular_file_beneath, Manifest, ScanConfig, META_DIR_NAME,
+    compute_merkle_root, hash_dir, hash_open_regular_file, ExternalHardlinkFinding, Manifest,
+    ScanConfig, META_DIR_NAME,
 };
 use crate::merkle::{compute_diff, solve_nway, DiffStats, MergePlan, WorkspaceDiff};
 use crate::sys::{
-    create_dir_0700, metadata_timestamps_ns, now_ns, probe_fs_ctime_ns, wait_past_fs_tick,
-    PoolLock, RACY_MTIME_MARGIN_NS,
+    create_dir_0700, now_ns, probe_fs_ctime_ns, sync_dir_fd, wait_past_fs_tick, PoolLock,
+    RACY_MTIME_MARGIN_NS,
 };
 use crate::tx::journal::{
     execute_atomic_plan, recover_pending_transactions, FaultMode, MergeError, MergeReceipt,
@@ -19,11 +25,30 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 /// Default ephemera globs excluded from diffs and merges unless `--include-ephemera` is passed.
 pub const DEFAULT_EPHEMERA_GLOBS: &[&str] = &["target/**", "node_modules/**", ".venv/**"];
+
+/// Confused-deputy hygiene policy for non-ephemera external hardlinks entering merge, checkpoint,
+/// or patch-bundle export paths.
+///
+/// An entry inside a fork is classified as an external hardlink only if its inode is NOT a known
+/// birth-base inode (live or retired) AND its `st_nlink` exceeds the count of links to that inode
+/// inside the fork itself. Intra-fork hardlinks (`ln a.txt b.txt`) and ephemera cache links
+/// (such as `pnpm` inside `node_modules/**`, `uv` inside `.venv/**`, or `ccache` inside `target/**`)
+/// are not rejected under default settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalHardlinkPolicy {
+    /// Reject non-ephemera external hardlinks entering merge, checkpoint, or export.
+    #[default]
+    Reject,
+    /// Emit a warning to `stderr` and permit the operation.
+    Warn,
+    /// Permit external hardlinks silently.
+    Allow,
+}
 
 /// Configuration for initializing or opening a `WorkspacePool`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +59,10 @@ pub struct PoolConfig {
     pub max_files: usize,
     pub max_depth: usize,
     pub max_forks: usize,
+    #[serde(default)]
+    pub external_hardlink_policy: ExternalHardlinkPolicy,
+    #[serde(default)]
+    pub allow_submounts_in_forks: bool,
 }
 
 impl Default for PoolConfig {
@@ -48,6 +77,8 @@ impl Default for PoolConfig {
             max_files: 500_000,
             max_depth: 128,
             max_forks: 256,
+            external_hardlink_policy: ExternalHardlinkPolicy::Reject,
+            allow_submounts_in_forks: false,
         }
     }
 }
@@ -62,6 +93,18 @@ impl PoolConfig {
     /// Replaces the configured ephemera glob list.
     pub fn with_ephemera_globs(mut self, globs: Vec<String>) -> Self {
         self.ephemera_globs = globs;
+        self
+    }
+
+    /// Sets the confused-deputy policy for external hardlinks entering merge/checkpoint/export.
+    pub fn with_external_hardlink_policy(mut self, policy: ExternalHardlinkPolicy) -> Self {
+        self.external_hardlink_policy = policy;
+        self
+    }
+
+    /// Controls whether mount-point crossings (`st_dev != fork_root_dev`) are permitted in forks.
+    pub fn with_allow_submounts_in_forks(mut self, allow: bool) -> Self {
+        self.allow_submounts_in_forks = allow;
         self
     }
 }
@@ -91,6 +134,7 @@ pub struct ForkHandle {
     id: ForkId,
     path: PathBuf,
     tmp_dir: PathBuf,
+    meta_dir: PathBuf,
     strategy: CowStrategy,
 }
 
@@ -108,31 +152,21 @@ impl ForkHandle {
         self.strategy
     }
 
-    /// Writes `data` to a relative path inside this fork via atomic temp+rename copy-up.
+    /// Writes `data` to a relative path inside this fork via held-fd `openat` + atomic `renameat`
+    /// copy-up, preventing symlink-swap TOCTOU races without acquiring `PoolLock`.
     pub fn write_cow(&self, rel: impl AsRef<Path>, data: &[u8]) -> Result<(), CowError> {
         let rel = rel.as_ref();
         validate_relative_path(rel)?;
-        let mut cursor = self.path.clone();
-        if let Some(parent) = rel.parent() {
-            for comp in parent.components() {
-                if let std::path::Component::Normal(name) = comp {
-                    cursor.push(name);
-                    if let Ok(meta) = fs::symlink_metadata(&cursor) {
-                        if meta.file_type().is_symlink() {
-                            return Err(CowError::ConfinementViolation {
-                                path: rel.to_path_buf(),
-                                reason: "refusing write through symlinked directory".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        backend::write_file_cow(&self.path.join(rel), data, false)
+        let fork_fd = open_fork_root_fd(&self.meta_dir, self.id.as_str())?;
+        write_file_beneath(fork_fd.as_fd(), rel, data, 0o644, false)
     }
 }
 
 /// Manages `.cow-wt/` metadata, base manifests, and active Copy-on-Write forks.
+///
+/// Locking invariant: only public entry-point methods acquire `PoolLock` (`LOCK_EX` for mutating
+/// operations, `LOCK_SH` for read-only operations). All internal `*_locked` helpers receive a
+/// `&PoolLock` proof reference and never re-acquire the pool lock.
 #[derive(Clone, Debug)]
 pub struct WorkspacePool {
     root: PathBuf,
@@ -155,7 +189,7 @@ impl WorkspacePool {
         create_dir_0700(&meta_dir.join("tmp"))?;
         create_dir_0700(&meta_dir.join("bases"))?;
         create_dir_0700(&meta_dir.join("tx"))?;
-        let _lock = PoolLock::acquire(&meta_dir.join("pool.lock"))?;
+        let _lock = PoolLock::acquire_exclusive(&meta_dir.join("pool.lock"))?;
 
         let state_path = meta_dir.join("state.json");
         let manifest_path = meta_dir.join("base_manifest.json");
@@ -191,6 +225,8 @@ impl WorkspacePool {
                 max_files: cfg.max_files,
                 max_depth: cfg.max_depth,
                 special_file_policy: cfg.special_file_policy,
+                enforce_same_mount: false,
+                extra_known_base_inodes: None,
             };
             let scan = Manifest::scan(&scan_root, &scan_cfg)?;
             store_base_snapshot(&meta_dir, &scan.manifest)?;
@@ -241,7 +277,7 @@ impl WorkspacePool {
         Ok(batch.remove(0))
     }
 
-    /// Creates multiple isolated CoW forks in parallel under a single pool state update.
+    /// Creates multiple isolated CoW forks in parallel under a single exclusive pool lock update.
     pub fn fork_batch(&self, labels: &[String]) -> Result<Vec<ForkHandle>, CowError> {
         if labels.is_empty() {
             return Ok(Vec::new());
@@ -253,7 +289,7 @@ impl WorkspacePool {
                 return Err(CowError::ForkAlreadyExists(label.clone()));
             }
         }
-        let _lock = PoolLock::acquire(&self.meta_dir.join("pool.lock"))?;
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
         for label in labels {
@@ -270,7 +306,11 @@ impl WorkspacePool {
 
         if self.strategy == CowStrategy::HardlinkCow {
             let cur_base = self.base_manifest()?;
-            self.verify_base_dir_against_watermark(&cur_base, state.last_link_ctime_ns)?;
+            self.verify_base_dir_against_watermark_locked(
+                &lock,
+                &cur_base,
+                state.last_link_ctime_ns,
+            )?;
         }
 
         let birth_manifest = if self.strategy == CowStrategy::HardlinkCow {
@@ -287,6 +327,8 @@ impl WorkspacePool {
                 max_files: self.cfg.max_files,
                 max_depth: self.cfg.max_depth,
                 special_file_policy: self.cfg.special_file_policy,
+                enforce_same_mount: false,
+                extra_known_base_inodes: None,
             };
             let live = Manifest::scan(&self.root, &scan_cfg)?.manifest;
             store_base_snapshot(&self.meta_dir, &live)?;
@@ -316,6 +358,7 @@ impl WorkspacePool {
                     id: ForkId(label.clone()),
                     path: fork_dir,
                     tmp_dir,
+                    meta_dir: meta_dir.clone(),
                     strategy,
                 })
             })
@@ -353,7 +396,7 @@ impl WorkspacePool {
 
     /// Registers forks whose directories were cloned in parallel by the benchmark harness.
     pub(crate) fn register_precloned_forks(&self, labels: &[String]) -> Result<(), CowError> {
-        let _lock = PoolLock::acquire(&self.meta_dir.join("pool.lock"))?;
+        let _lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
         let base = self.base_manifest()?;
@@ -378,7 +421,7 @@ impl WorkspacePool {
         write_json_atomic(&state_path, &state)
     }
 
-    /// Resolves a `ForkHandle` for an existing registered fork.
+    /// Resolves a `ForkHandle` for an existing registered fork (lock-free atomic snapshot read).
     pub fn fork_handle(&self, fork: &ForkId) -> Result<ForkHandle, CowError> {
         validate_fork_label(fork.as_str())?;
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
@@ -390,6 +433,7 @@ impl WorkspacePool {
             id: rec.id.clone(),
             path: self.meta_dir.join("forks").join(fork.as_str()),
             tmp_dir: self.meta_dir.join("tmp").join(fork.as_str()),
+            meta_dir: self.meta_dir.clone(),
             strategy: rec.strategy,
         })
     }
@@ -405,6 +449,17 @@ impl WorkspacePool {
         fork: &ForkId,
         include_ephemera: bool,
     ) -> Result<WorkspaceDiff, CowError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let (diff, _) = self.diff_locked(&lock, fork, include_ephemera)?;
+        Ok(diff)
+    }
+
+    pub(crate) fn diff_locked(
+        &self,
+        _lock: &PoolLock,
+        fork: &ForkId,
+        include_ephemera: bool,
+    ) -> Result<(WorkspaceDiff, Vec<ExternalHardlinkFinding>), CowError> {
         validate_fork_label(fork.as_str())?;
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
         let rec = state
@@ -413,6 +468,7 @@ impl WorkspacePool {
             .ok_or_else(|| CowError::ForkNotFound(fork.0.clone()))?;
         let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
         let fork_dir = self.meta_dir.join("forks").join(fork.as_str());
+        let fork_fd = open_fork_root_fd(&self.meta_dir, fork.as_str())?;
         let ctime_ceiling = if rec.strategy == CowStrategy::HardlinkCow {
             rec.created_end_ctime_ns.max(state.last_link_ctime_ns)
         } else {
@@ -426,8 +482,10 @@ impl WorkspacePool {
             max_files: self.cfg.max_files,
             max_depth: self.cfg.max_depth,
             special_file_policy: self.cfg.special_file_policy,
+            enforce_same_mount: !self.cfg.allow_submounts_in_forks,
+            extra_known_base_inodes: None,
         };
-        let scan = Manifest::scan(&fork_dir, &scan_cfg)?;
+        let scan = Manifest::scan_fd(fork_fd.as_fd(), &fork_dir, &scan_cfg)?;
         let violations = if rec.strategy == CowStrategy::HardlinkCow {
             self.verify_hardlink_integrity(
                 &birth_base,
@@ -445,13 +503,41 @@ impl WorkspacePool {
             cache_hits: scan.cache_hits,
         };
         let ephemera = (!include_ephemera).then_some(&self.ephemera_set);
-        Ok(compute_diff(
-            &birth_base,
-            &scan.manifest,
-            ephemera,
-            stats,
-            violations,
-        ))
+        let diff = compute_diff(&birth_base, &scan.manifest, ephemera, stats, violations);
+        Ok((diff, scan.external_hardlinks))
+    }
+
+    fn enforce_external_hardlinks(
+        &self,
+        findings: &[ExternalHardlinkFinding],
+        include_ephemera: bool,
+    ) -> Result<(), CowError> {
+        for finding in findings {
+            if !include_ephemera && self.ephemera_set.is_match(&finding.path) {
+                continue;
+            }
+            match self.cfg.external_hardlink_policy {
+                ExternalHardlinkPolicy::Reject => {
+                    return Err(CowError::ExternalHardlink {
+                        path: finding.path.clone(),
+                        ino: finding.ino,
+                        nlink: finding.nlink,
+                        in_fork_links: finding.in_fork_links,
+                    });
+                }
+                ExternalHardlinkPolicy::Warn => {
+                    eprintln!(
+                        "warning: external hardlink at `{}` (ino={}, nlink={}, in_fork_links={})",
+                        finding.path.display(),
+                        finding.ino,
+                        finding.nlink,
+                        finding.in_fork_links
+                    );
+                }
+                ExternalHardlinkPolicy::Allow => {}
+            }
+        }
+        Ok(())
     }
 
     fn load_birth_base(&self, birth_hex: &str) -> Result<Manifest, CowError> {
@@ -467,26 +553,27 @@ impl WorkspacePool {
         self.base_manifest()
     }
 
-    fn verify_base_dir_against_watermark(
+    fn verify_base_dir_against_watermark_locked(
         &self,
+        _lock: &PoolLock,
         base: &Manifest,
         watermark_ctime_ns: i128,
     ) -> Result<(), CowError> {
         let base_dir = self.meta_dir.join("base");
+        let base_fd = open_dir_root_nofollow(&base_dir)?;
         for (rel, base_meta) in &base.entries {
             if !matches!(base_meta.kind, EntryKind::Regular { .. }) {
                 continue;
             }
-            if let Ok(file) = open_regular_beneath(&base_dir, rel) {
-                let meta = file.metadata().map_err(|e| CowError::io(rel, e))?;
-                let (mtime_ns, ctime_ns) = metadata_timestamps_ns(&meta);
-                let writable = (meta.mode() & 0o222) != 0;
+            if let Ok(mut file) = open_regular_beneath_fd(base_fd.as_fd(), rel) {
+                let stat = fstat_fd(file.as_fd(), rel)?;
+                let writable = stat.is_writable();
                 if writable
-                    || meta.size() != base_meta.size
-                    || mtime_ns != base_meta.mtime_ns
-                    || ctime_ns > watermark_ctime_ns
+                    || stat.size != base_meta.size
+                    || stat.mtime_ns != base_meta.mtime_ns
+                    || stat.ctime_ns > watermark_ctime_ns
                 {
-                    let actual_hash = hash_regular_file_beneath(&base_dir, rel)?;
+                    let actual_hash = hash_open_regular_file(&mut file, rel)?;
                     if actual_hash != base_meta.blake3 || writable {
                         return Err(CowError::HardlinkInPlaceViolation {
                             path: rel.clone(),
@@ -508,6 +595,7 @@ impl WorkspacePool {
         ctime_ceiling_ns: i128,
     ) -> Result<Vec<MergeConflict>, CowError> {
         let base_dir = self.meta_dir.join("base");
+        let base_fd = open_dir_root_nofollow(&base_dir)?;
         let racy_floor = fork_start_ns.saturating_sub(RACY_MTIME_MARGIN_NS);
         let mut violations = Vec::new();
         let mut flagged: BTreeSet<PathBuf> = BTreeSet::new();
@@ -532,17 +620,16 @@ impl WorkspacePool {
             if flagged.contains(rel) {
                 continue;
             }
-            if let Ok(file) = open_regular_beneath(&base_dir, rel) {
-                let meta = file.metadata().map_err(|e| CowError::io(rel, e))?;
-                let (mtime_ns, ctime_ns) = metadata_timestamps_ns(&meta);
-                let writable = (meta.mode() & 0o222) != 0;
+            if let Ok(mut file) = open_regular_beneath_fd(base_fd.as_fd(), rel) {
+                let stat = fstat_fd(file.as_fd(), rel)?;
+                let writable = stat.is_writable();
                 let suspicious = writable
-                    || meta.size() != base_meta.size
-                    || mtime_ns != base_meta.mtime_ns
-                    || mtime_ns >= racy_floor
-                    || ctime_ns > ctime_ceiling_ns;
+                    || stat.size != base_meta.size
+                    || stat.mtime_ns != base_meta.mtime_ns
+                    || stat.mtime_ns >= racy_floor
+                    || stat.ctime_ns > ctime_ceiling_ns;
                 if suspicious {
-                    let actual_hash = hash_regular_file_beneath(&base_dir, rel)?;
+                    let actual_hash = hash_open_regular_file(&mut file, rel)?;
                     if actual_hash != base_meta.blake3 || writable {
                         flagged.insert(rel.clone());
                         violations.push(MergeConflict::HardlinkInPlaceViolation {
@@ -561,7 +648,7 @@ impl WorkspacePool {
         self.discard_batch(&[fork])
     }
 
-    /// Discards multiple active forks in parallel under a single pool lock update.
+    /// Discards multiple active forks in parallel under a single exclusive pool lock update.
     pub fn discard_batch(&self, forks: &[ForkId]) -> Result<(), CowError> {
         if forks.is_empty() {
             return Ok(());
@@ -569,7 +656,7 @@ impl WorkspacePool {
         for fork in forks {
             validate_fork_label(fork.as_str())?;
         }
-        let _lock = PoolLock::acquire(&self.meta_dir.join("pool.lock"))?;
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
         for fork in forks {
@@ -579,7 +666,11 @@ impl WorkspacePool {
         }
         if self.strategy == CowStrategy::HardlinkCow {
             let cur_base = self.base_manifest()?;
-            self.verify_base_dir_against_watermark(&cur_base, state.last_link_ctime_ns)?;
+            self.verify_base_dir_against_watermark_locked(
+                &lock,
+                &cur_base,
+                state.last_link_ctime_ns,
+            )?;
         }
         let meta_dir = self.meta_dir.clone();
         forks
@@ -601,6 +692,7 @@ impl WorkspacePool {
 
     /// Lists all active fork identifiers registered in this pool.
     pub fn list_forks(&self) -> Result<Vec<ForkId>, CowError> {
+        let _lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
         let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
         Ok(state.forks.keys().cloned().map(ForkId).collect())
     }
@@ -611,13 +703,30 @@ impl WorkspacePool {
         forks: &[ForkId],
         include_ephemera: bool,
     ) -> Result<MergePlan, MergeError> {
+        let lock = PoolLock::acquire_shared(&self.meta_dir.join("pool.lock"))?;
+        let state: PoolState = read_json(&self.meta_dir.join("state.json"))?;
         let current_base = self.base_manifest()?;
-        let (plan, _) = self.prepare_merge_plan(&current_base, forks, include_ephemera)?;
+        if self.strategy == CowStrategy::HardlinkCow {
+            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
+                .verify_base_dir_against_watermark_locked(
+                    &lock,
+                    &current_base,
+                    state.last_link_ctime_ns,
+                )
+            {
+                return Err(MergeError::Conflicts(vec![
+                    MergeConflict::HardlinkInPlaceViolation { path, base_ino },
+                ]));
+            }
+        }
+        let (plan, _) =
+            self.prepare_merge_plan_locked(&lock, &current_base, forks, include_ephemera)?;
         Ok(plan)
     }
 
-    fn prepare_merge_plan(
+    pub(crate) fn prepare_merge_plan_locked(
         &self,
+        lock: &PoolLock,
         current_base: &Manifest,
         forks: &[ForkId],
         include_ephemera: bool,
@@ -631,7 +740,8 @@ impl WorkspacePool {
                 .get(fid.as_str())
                 .ok_or_else(|| CowError::ForkNotFound(fid.0.clone()))?;
             let birth_base = self.load_birth_base(&rec.birth_merkle_root)?;
-            let diff = self.diff_with_options(fid, include_ephemera)?;
+            let (diff, ext_links) = self.diff_locked(lock, fid, include_ephemera)?;
+            self.enforce_external_hardlinks(&ext_links, include_ephemera)?;
             if birth_base.merkle_root != current_base.merkle_root {
                 collect_stale_base_conflicts(
                     fid,
@@ -676,13 +786,13 @@ impl WorkspacePool {
         include_ephemera: bool,
         fault: FaultMode,
     ) -> Result<MergeReceipt, MergeError> {
-        let _lock = PoolLock::acquire(&self.meta_dir.join("pool.lock"))?;
+        let lock = PoolLock::acquire_exclusive(&self.meta_dir.join("pool.lock"))?;
         let state_path = self.meta_dir.join("state.json");
         let mut state: PoolState = read_json(&state_path)?;
         let mut base = self.base_manifest()?;
         if self.strategy == CowStrategy::HardlinkCow {
-            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) =
-                self.verify_base_dir_against_watermark(&base, state.last_link_ctime_ns)
+            if let Err(CowError::HardlinkInPlaceViolation { path, base_ino }) = self
+                .verify_base_dir_against_watermark_locked(&lock, &base, state.last_link_ctime_ns)
             {
                 return Err(MergeError::Conflicts(vec![
                     MergeConflict::HardlinkInPlaceViolation { path, base_ino },
@@ -690,10 +800,12 @@ impl WorkspacePool {
             }
         }
 
-        let (plan, _) = self.prepare_merge_plan(&base, forks, include_ephemera)?;
+        let (plan, _) = self.prepare_merge_plan_locked(&lock, &base, forks, include_ephemera)?;
         let tx_id = format!("tx-{}-{}", std::process::id(), now_ns());
         let outcome = execute_atomic_plan(&self.root, &self.meta_dir, &tx_id, &plan, fault)?;
 
+        // If post-commit base sync fails (e.g. concurrent root edit changed bytes after commit),
+        // leave the Committed journal in `.cow-wt/tx/` so the next `open_or_init` rebuilds base.
         sync_base_after_commit(&self.root, &self.meta_dir, self.strategy, &plan, &mut base)?;
         store_base_snapshot(&self.meta_dir, &base)?;
         let post_ctime = probe_fs_ctime_ns(&self.meta_dir.join(".ctime-probe"))?;
@@ -773,43 +885,43 @@ fn collect_stale_base_conflicts(
     }
 }
 
-fn sync_base_after_commit(
+pub(crate) fn sync_base_after_commit(
     root: &Path,
     meta_dir: &Path,
     strategy: CowStrategy,
     plan: &MergePlan,
     base: &mut Manifest,
 ) -> Result<(), CowError> {
-    let base_dir = meta_dir.join("base");
+    let root_fd = open_dir_root_nofollow(root)?;
+    let base_fd = if strategy == CowStrategy::HardlinkCow {
+        Some(open_dir_root_nofollow(&meta_dir.join("base"))?)
+    } else {
+        None
+    };
+
     for del in &plan.pre_mkdir_deletes {
-        if strategy == CowStrategy::HardlinkCow {
-            let p = base_dir.join(del);
-            let _ = fs::remove_file(&p);
+        if let Some(bfd) = base_fd.as_ref() {
+            remove_non_dir_beneath_if_exists(bfd.as_fd(), del)?;
         }
         base.entries.remove(del);
     }
 
     for rel_dir in &plan.dirs_to_create {
-        if strategy == CowStrategy::HardlinkCow {
-            fs::create_dir_all(base_dir.join(rel_dir))
-                .map_err(|e| CowError::io(base_dir.join(rel_dir), e))?;
+        if let Some(bfd) = base_fd.as_ref() {
+            let _ = mkdir_p_beneath_fd(bfd.as_fd(), rel_dir, 0o755)?;
         }
-        let target_dir = if strategy == CowStrategy::HardlinkCow {
-            base_dir.join(rel_dir)
-        } else {
-            root.join(rel_dir)
-        };
-        if let Ok(meta) = fs::symlink_metadata(&target_dir) {
-            let (mtime_ns, ctime_ns) = metadata_timestamps_ns(&meta);
+        let target_fd = base_fd.as_ref().unwrap_or(&root_fd);
+        if let Some(stat) = fstatat_beneath_fd(target_fd.as_fd(), rel_dir)? {
             base.entries.insert(
                 rel_dir.clone(),
                 EntryMeta {
                     kind: EntryKind::Dir,
                     size: 0,
-                    mtime_ns,
-                    ctime_ns,
-                    ino: meta.ino(),
-                    mode: meta.mode() & 0o777,
+                    mtime_ns: stat.mtime_ns,
+                    ctime_ns: stat.ctime_ns,
+                    dev: stat.dev,
+                    ino: stat.ino,
+                    mode: stat.mode & 0o777,
                     blake3: hash_dir(),
                 },
             );
@@ -817,70 +929,115 @@ fn sync_base_after_commit(
     }
 
     for upsert in &plan.upserts {
-        let src_in_root = root.join(&upsert.path);
-        let tracked_path = if strategy == CowStrategy::HardlinkCow {
-            let dst_in_base = base_dir.join(&upsert.path);
-            match &upsert.meta.kind {
-                EntryKind::Regular { .. } => {
-                    let root_meta = fs::symlink_metadata(&src_in_root)
-                        .map_err(|e| CowError::io(&src_in_root, e))?;
-                    hardlink::copy_single_readonly_file(&src_in_root, &dst_in_base, &root_meta)?;
+        let tracked_stat = match &upsert.meta.kind {
+            EntryKind::Regular { .. } => {
+                if let Some(bfd) = base_fd.as_ref() {
+                    copy_regular_beneath_verified(
+                        root_fd.as_fd(),
+                        bfd.as_fd(),
+                        &upsert.path,
+                        upsert.meta.blake3,
+                        true,
+                        true,
+                    )?
+                } else {
+                    verify_regular_beneath_fd(root_fd.as_fd(), &upsert.path, upsert.meta.blake3)?
                 }
-                EntryKind::Symlink { target } => {
-                    if let Some(p) = dst_in_base.parent() {
-                        fs::create_dir_all(p).map_err(|e| CowError::io(p, e))?;
-                    }
-                    let _ = fs::remove_file(&dst_in_base);
-                    use std::os::unix::ffi::OsStrExt;
-                    let os_t = std::ffi::OsStr::from_bytes(target.as_slice());
-                    std::os::unix::fs::symlink(os_t, &dst_in_base)
-                        .map_err(|e| CowError::io(&dst_in_base, e))?;
-                }
-                EntryKind::Dir => {}
             }
-            dst_in_base
-        } else {
-            src_in_root
+            EntryKind::Symlink { target } => {
+                // Verify live symlink in root still points to the planned target before recording.
+                let leaf = upsert
+                    .path
+                    .file_name()
+                    .ok_or_else(|| CowError::InvalidPath(upsert.path.clone()))?;
+                let parent = upsert.path.parent().unwrap_or_else(|| Path::new(""));
+                let root_parent_fd = open_dir_beneath_fd(root_fd.as_fd(), parent)?;
+                let live_target = readlinkat_fd(root_parent_fd.as_fd(), leaf, &upsert.path)?;
+                if live_target.as_slice() != target.as_slice() {
+                    return Err(CowError::PostCommitBaseSyncFailed {
+                        path: upsert.path.clone(),
+                        reason: "symlink target changed in workspace root after commit".to_string(),
+                    });
+                }
+                if let Some(bfd) = base_fd.as_ref() {
+                    let dst_parent_fd = mkdir_p_beneath_fd(bfd.as_fd(), parent, 0o755)?;
+                    let _ = unlinkat_fd(dst_parent_fd.as_fd(), leaf, 0, &upsert.path);
+                    symlinkat_fd(target.as_slice(), dst_parent_fd.as_fd(), leaf, &upsert.path)?;
+                    sync_dir_fd(dst_parent_fd.as_fd(), parent)?;
+                    fstatat_nofollow_fd(dst_parent_fd.as_fd(), leaf, &upsert.path)?
+                } else {
+                    fstatat_nofollow_fd(root_parent_fd.as_fd(), leaf, &upsert.path)?
+                }
+            }
+            EntryKind::Dir => continue,
         };
-        let meta =
-            fs::symlink_metadata(&tracked_path).map_err(|e| CowError::io(&tracked_path, e))?;
-        let (mtime_ns, ctime_ns) = metadata_timestamps_ns(&meta);
         base.entries.insert(
             upsert.path.clone(),
             EntryMeta {
                 kind: upsert.meta.kind.clone(),
-                size: meta.size(),
-                mtime_ns,
-                ctime_ns,
-                ino: meta.ino(),
-                mode: meta.mode() & 0o777,
+                size: tracked_stat.size,
+                mtime_ns: tracked_stat.mtime_ns,
+                ctime_ns: tracked_stat.ctime_ns,
+                dev: tracked_stat.dev,
+                ino: tracked_stat.ino,
+                mode: tracked_stat.mode & 0o777,
                 blake3: upsert.meta.blake3,
             },
         );
     }
 
     for del in &plan.deletes {
-        if strategy == CowStrategy::HardlinkCow {
-            let p = base_dir.join(del);
-            if fs::symlink_metadata(&p).is_ok() {
-                let _ = fs::remove_file(&p);
-            }
+        if let Some(bfd) = base_fd.as_ref() {
+            remove_non_dir_beneath_if_exists(bfd.as_fd(), del)?;
         }
         base.entries.remove(del);
     }
 
     for del_dir in &plan.dirs_to_delete {
-        if strategy == CowStrategy::HardlinkCow {
-            let p = base_dir.join(del_dir);
-            if p.is_dir() {
-                let _ = fs::remove_dir(&p);
-            }
+        if let Some(bfd) = base_fd.as_ref() {
+            remove_dir_beneath_if_exists(bfd.as_fd(), del_dir)?;
         }
         base.entries.remove(del_dir);
     }
 
     base.merkle_root = compute_merkle_root(&base.entries);
     write_json_atomic(&meta_dir.join("base_manifest.json"), base)
+}
+
+fn remove_non_dir_beneath_if_exists(
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    rel: &Path,
+) -> Result<(), CowError> {
+    let leaf = rel
+        .file_name()
+        .ok_or_else(|| CowError::InvalidPath(rel.to_path_buf()))?;
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let Ok(parent_fd) = open_dir_beneath_fd(root_fd, parent) else {
+        return Ok(());
+    };
+    if fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel).is_ok() {
+        let _ = unlinkat_fd(parent_fd.as_fd(), leaf, 0, rel);
+    }
+    Ok(())
+}
+
+fn remove_dir_beneath_if_exists(
+    root_fd: std::os::fd::BorrowedFd<'_>,
+    rel: &Path,
+) -> Result<(), CowError> {
+    let leaf = rel
+        .file_name()
+        .ok_or_else(|| CowError::InvalidPath(rel.to_path_buf()))?;
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let Ok(parent_fd) = open_dir_beneath_fd(root_fd, parent) else {
+        return Ok(());
+    };
+    if let Ok(stat) = fstatat_nofollow_fd(parent_fd.as_fd(), leaf, rel) {
+        if stat.is_dir() {
+            let _ = unlinkat_fd(parent_fd.as_fd(), leaf, libc::AT_REMOVEDIR, rel);
+        }
+    }
+    Ok(())
 }
 
 fn rebuild_base_and_manifest(
@@ -909,6 +1066,8 @@ fn rebuild_base_and_manifest(
         max_files: cfg.max_files,
         max_depth: cfg.max_depth,
         special_file_policy: cfg.special_file_policy,
+        enforce_same_mount: false,
+        extra_known_base_inodes: None,
     };
     let scan = Manifest::scan(&scan_root, &scan_cfg)?;
     store_base_snapshot(meta_dir, &scan.manifest)?;
@@ -979,4 +1138,59 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     let bytes =
         serde_json::to_vec_pretty(value).map_err(|e| CowError::CorruptedMetadata(e.to_string()))?;
     backend::write_file_cow_mode(path, &bytes, 0o600, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle::PlannedUpsert;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sync_base_after_commit_rejects_tampered_root_without_poisoning_base() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("app.txt"), b"original").unwrap();
+        let cfg = PoolConfig::default().with_force_strategy(Some(CowStrategy::HardlinkCow));
+        let pool = WorkspacePool::open_or_init(dir.path(), cfg).unwrap();
+
+        let mut base = pool.base_manifest().unwrap();
+        let expected_hash = *blake3::hash(b"file\0expected-v2").as_bytes();
+        // Simulate concurrent tamper in root before sync_base_after_commit runs.
+        fs::write(dir.path().join("app.txt"), b"tampered-v2").unwrap();
+        let plan = MergePlan {
+            upserts: vec![PlannedUpsert {
+                path: PathBuf::from("app.txt"),
+                source_fork: ForkId("agent-0".into()),
+                meta: EntryMeta {
+                    kind: EntryKind::Regular { exec: false },
+                    size: 11,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o644,
+                    blake3: expected_hash,
+                },
+            }],
+            ..MergePlan::default()
+        };
+
+        let err = sync_base_after_commit(
+            pool.root(),
+            pool.meta_dir(),
+            CowStrategy::HardlinkCow,
+            &plan,
+            &mut base,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CowError::PostCommitBaseSyncFailed { .. }),
+            "expected PostCommitBaseSyncFailed, got {err:?}"
+        );
+        // Base snapshot must NOT have been overwritten with tampered bytes.
+        assert_eq!(
+            fs::read(pool.meta_dir().join("base/app.txt")).unwrap(),
+            b"original"
+        );
+    }
 }

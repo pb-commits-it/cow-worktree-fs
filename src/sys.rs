@@ -1,8 +1,12 @@
+#![allow(unsafe_code)]
+
 use crate::error::{CowError, SpecialFileKind};
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -10,6 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Coarse filesystem timestamp safety margin (20 ms) covering Linux `CLOCK_REALTIME_COARSE`.
 pub const RACY_MTIME_MARGIN_NS: i128 = 20_000_000;
+
+thread_local! {
+    static HELD_POOL_LOCKS: RefCell<HashSet<(u64, u64)>> = RefCell::new(HashSet::new());
+}
 
 /// Returns current wall-clock nanoseconds since UNIX epoch.
 pub fn now_ns() -> i128 {
@@ -85,13 +93,33 @@ pub fn open_regular_nofollow(path: &Path) -> Result<File, CowError> {
     Ok(file)
 }
 
-/// Acquires an exclusive advisory `flock` on the lock file. Dropped on close.
+/// Advisory `flock`-backed workspace pool lock with per-thread re-entrancy protection.
+///
+/// Only public `WorkspacePool` entry points acquire `PoolLock`; internal `*_locked` helpers accept
+/// a `&PoolLock` proof reference and never re-acquire. Any accidental nested acquisition on the
+/// same thread returns `CowError::LockReentrant` immediately instead of self-deadlocking.
 pub struct PoolLock {
     _file: File,
+    key: (u64, u64),
 }
 
 impl PoolLock {
+    /// Acquires an exclusive (`LOCK_EX`) advisory `flock` on `lock_path`.
+    pub fn acquire_exclusive(lock_path: &Path) -> Result<Self, CowError> {
+        Self::acquire_mode(lock_path, libc::LOCK_EX)
+    }
+
+    /// Acquires a shared (`LOCK_SH`) advisory `flock` on `lock_path`.
+    pub fn acquire_shared(lock_path: &Path) -> Result<Self, CowError> {
+        Self::acquire_mode(lock_path, libc::LOCK_SH)
+    }
+
+    /// Alias for `acquire_exclusive`.
     pub fn acquire(lock_path: &Path) -> Result<Self, CowError> {
+        Self::acquire_exclusive(lock_path)
+    }
+
+    fn acquire_mode(lock_path: &Path, op: libc::c_int) -> Result<Self, CowError> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -99,12 +127,46 @@ impl PoolLock {
             .truncate(false)
             .open(lock_path)
             .map_err(|e| CowError::io(lock_path, e))?;
-        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(CowError::io(lock_path, io::Error::last_os_error()));
+        let meta = file.metadata().map_err(|e| CowError::io(lock_path, e))?;
+        let key = (meta.dev(), meta.ino());
+        let already_held = HELD_POOL_LOCKS.with(|held| held.borrow().contains(&key));
+        if already_held {
+            return Err(CowError::LockReentrant(lock_path.to_path_buf()));
         }
-        Ok(Self { _file: file })
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(CowError::io(lock_path, err));
+        }
+        HELD_POOL_LOCKS.with(|held| {
+            held.borrow_mut().insert(key);
+        });
+        Ok(Self { _file: file, key })
+    }
+}
+
+impl Drop for PoolLock {
+    fn drop(&mut self) {
+        // Explicitly release the open-file-description flock before closing `_file` so a
+        // concurrently `fork(2)`ed pre-`execve(2)` child in another thread cannot prolong the lock.
+        loop {
+            // SAFETY: `self._file.as_raw_fd()` is a valid open file descriptor owned by this guard.
+            let rc = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+        let key = self.key;
+        let _ = HELD_POOL_LOCKS.try_with(|held| {
+            held.borrow_mut().remove(&key);
+        });
     }
 }
 
@@ -137,6 +199,22 @@ pub fn create_dir_0700(path: &Path) -> Result<(), CowError> {
         .map_err(|e| CowError::io(path, e))
 }
 
+/// Calls `fsync(2)` on an already-opened directory file descriptor.
+pub fn sync_dir_fd(fd: BorrowedFd<'_>, ctx: &Path) -> Result<(), CowError> {
+    loop {
+        // SAFETY: `fd` is a valid borrowed open directory descriptor.
+        let rc = unsafe { libc::fsync(fd.as_raw_fd()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(CowError::io(ctx, err));
+    }
+}
+
 /// Opens a directory descriptor (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) and calls `fsync`.
 pub fn sync_dir_path(dir: &Path) -> Result<(), CowError> {
     let cdir = os_to_cstring(dir.as_os_str(), dir)?;
@@ -151,7 +229,7 @@ pub fn sync_dir_path(dir: &Path) -> Result<(), CowError> {
     file.sync_all().map_err(|e| CowError::io(dir, e))
 }
 
-/// Relaxes directory permissions via fd-relative `openat(..., O_NOFOLLOW | O_DIRECTORY)` + `fchmod`.
+/// Sets file mode bits on an open descriptor via `fchmod`.
 pub fn fchmod_dir_fd(fd: &OwnedFd, mode: u32, ctx: &Path) -> Result<(), CowError> {
     // SAFETY: `fd` is an open directory descriptor.
     let rc = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
@@ -159,5 +237,62 @@ pub fn fchmod_dir_fd(fd: &OwnedFd, mode: u32, ctx: &Path) -> Result<(), CowError
         Ok(())
     } else {
         Err(CowError::io(ctx, io::Error::last_os_error()))
+    }
+}
+
+/// Returns free filesystem bytes at `path` via `statvfs(2)`.
+#[allow(clippy::unnecessary_cast)]
+pub fn statvfs_free_bytes(path: &Path) -> u64 {
+    let Ok(cpath) = os_to_cstring(path.as_os_str(), path) else {
+        return 0;
+    };
+    // SAFETY: `libc::statvfs` is a plain C POD struct initialized before syscall write.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable memory.
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc == 0 {
+        (st.f_bfree as u64).saturating_mul(st.f_frsize as u64)
+    } else {
+        0
+    }
+}
+
+/// Detects the filesystem type name hosting `path` via `statfs(2)`.
+#[allow(clippy::unnecessary_cast)]
+pub fn detect_fs_type(path: &Path) -> String {
+    let Ok(cpath) = os_to_cstring(path.as_os_str(), path) else {
+        return "unknown".to_string();
+    };
+    // SAFETY: `libc::statfs` is a plain C POD struct initialized before syscall write.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable memory.
+    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return "unknown".to_string();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match st.f_type as u64 {
+            0x0000_ef53 => "ext4".to_string(),
+            0x9123_683e => "btrfs".to_string(),
+            0x5846_5342 => "xfs".to_string(),
+            0x0102_1994 => "tmpfs".to_string(),
+            0xca45_1a4e => "bcachefs".to_string(),
+            other => format!("linux-0x{other:x}"),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bytes: Vec<u8> = st
+            .f_fstypename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "unix".to_string()
     }
 }

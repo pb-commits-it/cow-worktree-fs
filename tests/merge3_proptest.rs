@@ -18,6 +18,7 @@ fn synthetic_meta(tag: &[u8]) -> EntryMeta {
         size: tag.len() as u64,
         mtime_ns: 1_700_000_000_000_000_000,
         ctime_ns: 1_700_000_000_000_000_000,
+        dev: 0,
         ino: 1,
         mode: 0o644,
         blake3: hash,

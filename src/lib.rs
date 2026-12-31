@@ -1,5 +1,7 @@
 //! Zero-FUSE, zero-daemon Copy-on-Write speculative workspace engine.
 
+#![deny(unsafe_code)]
+
 pub mod backend;
 pub mod bench;
 pub mod confinement;
@@ -12,11 +14,16 @@ pub mod tx;
 
 pub use bench::{run_benchmark, BenchConfig, BenchReport};
 pub use error::{CowError, SpecialFileKind, SpecialFilePolicy};
-pub use merkle::{DiffStats, Manifest, MergePlan, PlannedUpsert, WorkspaceDiff};
-pub use pool::{ForkHandle, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS};
+pub use merkle::{
+    DiffStats, ExternalHardlinkFinding, Manifest, MergePlan, PlannedUpsert, WorkspaceDiff,
+};
+pub use pool::{
+    ExternalHardlinkPolicy, ForkHandle, PoolConfig, WorkspacePool, DEFAULT_EPHEMERA_GLOBS,
+};
 pub use runner::{
     parse_fork_selector, run_parallel_exec, ExecConfig, ExecResult, DEFAULT_MAX_OUTPUT_BYTES,
 };
+pub use sys::PoolLock;
 pub use tx::{FaultMode, MergeError, MergeReceipt};
 
 use bstr::BString;
@@ -58,6 +65,8 @@ pub struct EntryMeta {
     pub mtime_ns: i128,
     #[serde(default)]
     pub ctime_ns: i128,
+    #[serde(default)]
+    pub dev: u64,
     pub ino: u64,
     #[serde(default = "default_entry_mode")]
     pub mode: u32,

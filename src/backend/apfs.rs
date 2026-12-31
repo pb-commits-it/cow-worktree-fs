@@ -1,5 +1,10 @@
+#![allow(unsafe_code)]
+
 #[cfg(any(target_os = "macos", test))]
-use crate::confinement::validate_symlink_target;
+use crate::confinement::{
+    fstatat_nofollow_fd, open_dir_at_fd, open_dir_or_create_at_fd, open_dir_root_nofollow,
+    read_dir_fd_entries, readlinkat_fd, symlinkat_fd, validate_symlink_target,
+};
 use crate::error::{CowError, SpecialFilePolicy};
 #[cfg(any(target_os = "macos", test))]
 use crate::merkle::manifest::META_DIR_NAME;
@@ -10,9 +15,7 @@ use std::fs;
 #[cfg(any(target_os = "macos", test))]
 use std::io;
 #[cfg(any(target_os = "macos", test))]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(any(target_os = "macos", test))]
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 #[cfg(any(target_os = "macos", test))]
 use std::path::PathBuf;
@@ -97,33 +100,47 @@ pub(crate) fn clone_apfs_with_ops<O: ApfsCloneOps>(
     max_depth: usize,
 ) -> Result<(), CowError> {
     fs::create_dir_all(dst_root).map_err(|e| CowError::io(dst_root, e))?;
-    for entry_res in fs::read_dir(src_root).map_err(|e| CowError::io(src_root, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(src_root, e))?;
-        let name = entry.file_name();
+    let src_root_fd = open_dir_root_nofollow(src_root)?;
+    let dst_root_fd = open_dir_root_nofollow(dst_root)?;
+    let names = read_dir_fd_entries(src_root_fd.as_fd(), src_root)?;
+    for name in names {
         if name == META_DIR_NAME {
             continue;
         }
         let src = src_root.join(&name);
         let dst = dst_root.join(&name);
         let rel = PathBuf::from(&name);
-        let meta = fs::symlink_metadata(&src).map_err(|e| CowError::io(&src, e))?;
-        let ftype = meta.file_type();
-        if !ftype.is_dir() && !ftype.is_file() && !ftype.is_symlink() {
-            handle_special(&src, meta.mode(), policy)?;
+        let stat = fstatat_nofollow_fd(src_root_fd.as_fd(), &name, &rel)?;
+        if !stat.is_dir() && !stat.is_regular() && !stat.is_symlink() {
+            handle_special(&rel, stat.mode, policy)?;
             continue;
         }
-        if ftype.is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| CowError::io(&src, e))?;
-            validate_symlink_target(&rel, target.as_os_str().as_bytes())?;
+        if stat.is_symlink() {
+            let target = readlinkat_fd(src_root_fd.as_fd(), &name, &rel)?;
+            validate_symlink_target(&rel, &target)?;
         }
         match ops.clonefile_nofollow(&src, &dst) {
             Ok(()) => {
-                if ftype.is_dir() {
-                    validate_cloned_dir(&dst, &rel, policy, 1, max_depth)?;
+                if stat.is_dir() {
+                    let cloned_fd = open_dir_at_fd(dst_root_fd.as_fd(), &name, &rel)?;
+                    validate_cloned_dir_fd(cloned_fd.as_fd(), &rel, policy, 1, max_depth)?;
                 }
             }
-            Err(err) if ftype.is_dir() && is_clonefile_fallback_err(&err) => {
-                clone_dir_entry_by_entry(ops, &src, &dst, &rel, policy, 1, max_depth)?;
+            Err(err) if stat.is_dir() && is_clonefile_fallback_err(&err) => {
+                let child_src_fd = open_dir_at_fd(src_root_fd.as_fd(), &name, &rel)?;
+                let child_dst_fd =
+                    open_dir_or_create_at_fd(dst_root_fd.as_fd(), &name, 0o755, &rel)?;
+                clone_dir_entry_by_entry_fd(
+                    ops,
+                    child_src_fd.as_fd(),
+                    child_dst_fd.as_fd(),
+                    &src,
+                    &dst,
+                    &rel,
+                    policy,
+                    1,
+                    max_depth,
+                )?;
             }
             Err(err) => return Err(CowError::io(&dst, err)),
         }
@@ -132,8 +149,11 @@ pub(crate) fn clone_apfs_with_ops<O: ApfsCloneOps>(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn clone_dir_entry_by_entry<O: ApfsCloneOps>(
+#[allow(clippy::too_many_arguments)]
+fn clone_dir_entry_by_entry_fd<O: ApfsCloneOps>(
     ops: &O,
+    src_dir_fd: BorrowedFd<'_>,
+    dst_dir_fd: BorrowedFd<'_>,
     src_dir: &Path,
     dst_dir: &Path,
     rel_dir: &Path,
@@ -146,40 +166,52 @@ fn clone_dir_entry_by_entry<O: ApfsCloneOps>(
             "directory nesting depth exceeded {max_depth}"
         )));
     }
-    fs::create_dir_all(dst_dir).map_err(|e| CowError::io(dst_dir, e))?;
-    for entry_res in fs::read_dir(src_dir).map_err(|e| CowError::io(src_dir, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(src_dir, e))?;
-        let name = entry.file_name();
+    let names = read_dir_fd_entries(src_dir_fd, rel_dir)?;
+    for name in names {
         let src = src_dir.join(&name);
         let dst = dst_dir.join(&name);
         let rel = rel_dir.join(&name);
-        let meta = fs::symlink_metadata(&src).map_err(|e| CowError::io(&src, e))?;
-        let ftype = meta.file_type();
-        if ftype.is_dir() {
+        let stat = fstatat_nofollow_fd(src_dir_fd, &name, &rel)?;
+        if stat.is_dir() {
             match ops.clonefile_nofollow(&src, &dst) {
-                Ok(()) => {}
+                Ok(()) => {
+                    let cloned_fd = open_dir_at_fd(dst_dir_fd, &name, &rel)?;
+                    validate_cloned_dir_fd(cloned_fd.as_fd(), &rel, policy, depth + 1, max_depth)?;
+                }
                 Err(err) if is_clonefile_fallback_err(&err) => {
-                    clone_dir_entry_by_entry(ops, &src, &dst, &rel, policy, depth + 1, max_depth)?;
+                    let child_src_fd = open_dir_at_fd(src_dir_fd, &name, &rel)?;
+                    let child_dst_fd = open_dir_or_create_at_fd(dst_dir_fd, &name, 0o755, &rel)?;
+                    clone_dir_entry_by_entry_fd(
+                        ops,
+                        child_src_fd.as_fd(),
+                        child_dst_fd.as_fd(),
+                        &src,
+                        &dst,
+                        &rel,
+                        policy,
+                        depth + 1,
+                        max_depth,
+                    )?;
                 }
                 Err(err) => return Err(CowError::io(&dst, err)),
             }
-        } else if ftype.is_file() {
+        } else if stat.is_regular() {
             ops.clonefile_nofollow(&src, &dst)
                 .map_err(|e| CowError::io(&dst, e))?;
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&src).map_err(|e| CowError::io(&src, e))?;
-            validate_symlink_target(&rel, target.as_os_str().as_bytes())?;
-            symlink(&target, &dst).map_err(|e| CowError::io(&dst, e))?;
+        } else if stat.is_symlink() {
+            let target = readlinkat_fd(src_dir_fd, &name, &rel)?;
+            validate_symlink_target(&rel, &target)?;
+            symlinkat_fd(&target, dst_dir_fd, &name, &rel)?;
         } else {
-            handle_special(&src, meta.mode(), policy)?;
+            handle_special(&rel, stat.mode, policy)?;
         }
     }
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn validate_cloned_dir(
-    dir: &Path,
+fn validate_cloned_dir_fd(
+    dir_fd: BorrowedFd<'_>,
     rel_dir: &Path,
     policy: SpecialFilePolicy,
     depth: usize,
@@ -190,20 +222,18 @@ fn validate_cloned_dir(
             "directory nesting depth exceeded {max_depth}"
         )));
     }
-    for entry_res in fs::read_dir(dir).map_err(|e| CowError::io(dir, e))? {
-        let entry = entry_res.map_err(|e| CowError::io(dir, e))?;
-        let name = entry.file_name();
-        let abs = dir.join(&name);
+    let names = read_dir_fd_entries(dir_fd, rel_dir)?;
+    for name in names {
         let rel = rel_dir.join(&name);
-        let meta = fs::symlink_metadata(&abs).map_err(|e| CowError::io(&abs, e))?;
-        let ftype = meta.file_type();
-        if ftype.is_dir() {
-            validate_cloned_dir(&abs, &rel, policy, depth + 1, max_depth)?;
-        } else if ftype.is_symlink() {
-            let target = fs::read_link(&abs).map_err(|e| CowError::io(&abs, e))?;
-            validate_symlink_target(&rel, target.as_os_str().as_bytes())?;
-        } else if !ftype.is_file() {
-            handle_special(&abs, meta.mode(), policy)?;
+        let stat = fstatat_nofollow_fd(dir_fd, &name, &rel)?;
+        if stat.is_dir() {
+            let child_fd = open_dir_at_fd(dir_fd, &name, &rel)?;
+            validate_cloned_dir_fd(child_fd.as_fd(), &rel, policy, depth + 1, max_depth)?;
+        } else if stat.is_symlink() {
+            let target = readlinkat_fd(dir_fd, &name, &rel)?;
+            validate_symlink_target(&rel, &target)?;
+        } else if !stat.is_regular() {
+            handle_special(&rel, stat.mode, policy)?;
         }
     }
     Ok(())

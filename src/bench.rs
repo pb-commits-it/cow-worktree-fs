@@ -1,5 +1,5 @@
 use crate::error::CowError;
-use crate::sys::os_to_cstring;
+use crate::sys::{detect_fs_type, statvfs_free_bytes};
 use crate::{CowStrategy, ForkId, PoolConfig, WorkspacePool};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -310,59 +310,6 @@ fn walk_blocks(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn statvfs_free_bytes(path: &Path) -> u64 {
-    let Ok(cpath) = os_to_cstring(path.as_os_str(), path) else {
-        return 0;
-    };
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable memory.
-    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
-    if rc == 0 {
-        (st.f_bfree as u64).saturating_mul(st.f_frsize as u64)
-    } else {
-        0
-    }
-}
-
-#[allow(clippy::unnecessary_cast)]
-fn detect_fs_type(path: &Path) -> String {
-    let Ok(cpath) = os_to_cstring(path.as_os_str(), path) else {
-        return "unknown".to_string();
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `cpath` is NUL-terminated and `st` is valid writable memory.
-    let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
-        return "unknown".to_string();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match st.f_type as u64 {
-            0x0000_ef53 => "ext4".to_string(),
-            0x9123_683e => "btrfs".to_string(),
-            0x5846_5342 => "xfs".to_string(),
-            0x0102_1994 => "tmpfs".to_string(),
-            0xca45_1a4e => "bcachefs".to_string(),
-            other => format!("linux-0x{other:x}"),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let bytes: Vec<u8> = st
-            .f_fstypename
-            .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        "unix".to_string()
-    }
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
